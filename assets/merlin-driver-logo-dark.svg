@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2620 720" role="img" aria-label="Merlin Driver">
+<defs><linearGradient id="word" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#c084fc"/></linearGradient></defs>
+<g transform="translate(70 80) scale(.546875)"><defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#06112f"/><stop offset=".52" stop-color="#231f74"/><stop offset="1" stop-color="#5b218f"/></linearGradient>
+<linearGradient id="mark" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22e1ff"/><stop offset=".55" stop-color="#7c8cff"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
+<radialGradient id="glowA"><stop offset="0" stop-color="#22d3ee" stop-opacity=".55"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/></radialGradient>
+<radialGradient id="glowB"><stop offset="0" stop-color="#a855f7" stop-opacity=".52"/><stop offset="1" stop-color="#a855f7" stop-opacity="0"/></radialGradient>
+<clipPath id="clip"><rect width="1024" height="1024" rx="228"/></clipPath>
+</defs>
+<g clip-path="url(#clip)"><rect width="1024" height="1024" fill="url(#bg)"/><ellipse cx="95" cy="20" rx="475" ry="450" fill="url(#glowA)"/><ellipse cx="900" cy="915" rx="360" ry="345" fill="url(#glowB)"/></g>
+<rect x="4" y="4" width="1016" height="1016" rx="224" fill="none" stroke="#ffffff" stroke-opacity=".2" stroke-width="3"/>
+<path d="M159 514 A362 252 -13 1 0 736 287" fill="none" stroke="#7dd3fc" stroke-opacity=".52" stroke-width="24" stroke-linecap="round"/>
+<path d="M312 692 V362 L512 578 L712 362 V692" fill="none" stroke="url(#mark)" stroke-width="98" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M512 578 L455 505 L512 538 L569 505 Z" fill="#ffffff" fill-opacity=".86"/>
+<path d="M756 190 L768 240 L818 252 L768 264 L756 314 L744 264 L694 252 L744 240 Z" fill="#ffffff"/>
+<path d="M824 318 L829 337 L848 342 L829 347 L824 366 L819 347 L800 342 L819 337 Z" fill="#67e8f9"/></g>
+<text x="700" y="410" font-family="Noto Sans, Inter, Arial, sans-serif" font-size="190" font-weight="800" fill="#ffffff">Merlin<tspan dx="28" font-weight="600" fill="url(#word)">Driver</tspan></text>
+<text x="706" y="510" font-family="Noto Sans, Inter, Arial, sans-serif" font-size="54" fill="#becdeb">Seus arquivos, como mágica.</text>
+</svg>

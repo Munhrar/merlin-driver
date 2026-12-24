@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/merlin-driver-logo-dark.svg">
+    <img alt="Merlin Driver" src="assets/merlin-driver-logo-light.svg" width="720">
+  </picture>
+</p>
+
 # Merlin Driver
 
 Drive para Windows usando o armazenamento da conta do Telegram do próprio usuário.

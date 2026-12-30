@@ -38,6 +38,8 @@ jobs:
         env:
           MERLIN_API_ID: ${{ secrets.MERLIN_API_ID }}
           MERLIN_API_HASH: ${{ secrets.MERLIN_API_HASH }}
+          MERLIN_GOOGLE_CLIENT_ID: ${{ secrets.MERLIN_GOOGLE_CLIENT_ID }}
+          MERLIN_GOOGLE_CLIENT_SECRET: ${{ secrets.MERLIN_GOOGLE_CLIENT_SECRET }}
         shell: bash
         run: |
           set -euo pipefail
@@ -71,7 +73,11 @@ jobs:
           jq -n \
             --argjson api_id "$MERLIN_API_ID" \
             --arg api_hash "$MERLIN_API_HASH" \
-            '{api_id: $api_id, api_hash: $api_hash}' > config.local.json
+            --arg google_client_id "${MERLIN_GOOGLE_CLIENT_ID:-}" \
+            --arg google_client_secret "${MERLIN_GOOGLE_CLIENT_SECRET:-}" \
+            '{api_id: $api_id, api_hash: $api_hash}
+             + (if $google_client_id != "" then {google_client_id: $google_client_id} else {} end)
+             + (if $google_client_secret != "" then {google_client_secret: $google_client_secret} else {} end)' > config.local.json
           chmod 600 config.local.json
           echo "config.local.json criado a partir dos secrets (valores ocultos)."
 

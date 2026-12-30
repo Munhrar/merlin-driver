@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="banner.png" alt="Merlin Driver" width="100%">
+</p>
+
+<p align="center">
+  <img src="brand/merlin-driver-icon-256.png" alt="Logo do Merlin Driver" width="128">
+</p>
+
 # Merlin Driver
 
 Seu Telegram como armazenamento em nuvem, com **placeholders nativos do Windows** (Cloud Files API / CfAPI): os arquivos aparecem no Explorer e ocupam **quase nada** no disco até serem abertos. O conteúdo vive em um **canal privado do Telegram** da sua própria conta; o Merlin Driver mantém apenas um índice local com metadados.

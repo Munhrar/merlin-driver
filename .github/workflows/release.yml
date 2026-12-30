@@ -1,0 +1,271 @@
+name: Lançar versão (Windows + Linux)
+
+# Fluxo único de release do Merlin Driver:
+# 1) testes (portão: se falhar, nenhum instalador é gerado);
+# 2) build Windows (.exe/.msi) e Linux (AppImage/.deb) em paralelo;
+# 3) publicação: cria a release (se ainda não existir) e anexa os 4 instaladores.
+#
+# Como lançar: Actions > "Lançar versão (Windows + Linux)" > Run workflow.
+# Sem preencher nada, usa a versão do package.json (tag v<versão>) e cria a
+# release com as notas das "Novidades" do README. Também funciona do jeito
+# antigo: publicar uma release manualmente dispara o mesmo fluxo e os
+# instaladores são anexados a ela.
+
+"on":
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (opcional; vazio = v<versão do package.json>). Se a release não existir, ela é criada."
+        required: false
+        type: string
+      publicar:
+        description: "Criar/atualizar a release e anexar os instaladores (desmarque para só gerar e guardar como artefato)"
+        required: false
+        type: boolean
+        default: true
+      rascunho:
+        description: "Criar a release como rascunho (só vale se ela ainda não existir)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Sem certificado de assinatura: não procurar identidade de code signing.
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  testes:
+    name: Testes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.versao.outputs.version }}
+      tag: ${{ steps.versao.outputs.tag }}
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Configurar Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Determinar versão e tag
+        id: versao
+        shell: bash
+        env:
+          TAG_EVENTO: ${{ github.event.release.tag_name }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versão inválida no package.json: $version"
+            exit 1
+          fi
+          tag="${TAG_EVENTO:-${TAG_INPUT:-v$version}}"
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$tag" != "v$version" ]]; then
+            echo "::error::A tag $tag não bate com a versão $version do package.json. Rode o bump de versão ou informe a tag v$version."
+            exit 1
+          fi
+          echo "Versão $version, tag $tag"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar dependências (sem baixar o Electron)
+        run: npm ci --ignore-scripts
+
+      - name: Rodar a suíte de testes
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run test:providers
+          npm run test:webpanel
+          npm run test:update
+          npm run test:linux
+          npm run test:regressions
+
+  build-windows:
+    name: Build Windows (.exe e .msi)
+    needs: testes
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Configurar Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Criar config.local.json a partir dos secrets
+        env:
+          MERLIN_API_ID: ${{ secrets.MERLIN_API_ID }}
+          MERLIN_API_HASH: ${{ secrets.MERLIN_API_HASH }}
+          MERLIN_GOOGLE_CLIENT_ID: ${{ secrets.MERLIN_GOOGLE_CLIENT_ID }}
+          MERLIN_GOOGLE_CLIENT_SECRET: ${{ secrets.MERLIN_GOOGLE_CLIENT_SECRET }}
+        run: node scripts/ci-config.mjs
+
+      - name: Instalar dependências
+        run: npm ci
+
+      # O helper nativo MerlinCf.exe é compilado pelo csc.exe do .NET
+      # Framework 4.x, presente no runner windows-latest
+      # (C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe), e o logo
+      # pelo PowerShell nativo — nada extra para instalar.
+      # O dist roda clean-release antes do build (apaga só instaladores de
+      # versões anteriores; em CI a pasta release/ começa vazia) e o
+      # --publish never impede o electron-builder de tentar publicar sozinho.
+      - name: Gerar instaladores Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run dist -- --publish never 2>&1 |
+            Where-Object { $_ -notmatch '^config ok ->' } |
+            ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Conferir instaladores gerados
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.testes.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem release | Format-Table Name, Length
+          foreach ($ext in @('exe', 'msi')) {
+            $f = "release/MerlinDriver-Setup-$env:VERSION.$ext"
+            if (-not (Test-Path $f)) { throw "Instalador não gerado: $f" }
+          }
+
+      - name: Guardar instaladores Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlin-driver-windows
+          path: |
+            release/MerlinDriver-Setup-*.exe
+            release/MerlinDriver-Setup-*.msi
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux (AppImage e .deb)
+    needs: testes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Configurar Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Criar config.local.json a partir dos secrets
+        env:
+          MERLIN_API_ID: ${{ secrets.MERLIN_API_ID }}
+          MERLIN_API_HASH: ${{ secrets.MERLIN_API_HASH }}
+          MERLIN_GOOGLE_CLIENT_ID: ${{ secrets.MERLIN_GOOGLE_CLIENT_ID }}
+          MERLIN_GOOGLE_CLIENT_SECRET: ${{ secrets.MERLIN_GOOGLE_CLIENT_SECRET }}
+        run: node scripts/ci-config.mjs
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Gerar AppImage e .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run dist:linux -- --publish never 2>&1 | grep -v '^config ok ->'
+
+      - name: Conferir instaladores gerados
+        shell: bash
+        env:
+          VERSION: ${{ needs.testes.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release/
+          test -f "release/MerlinDriver-$VERSION.AppImage"
+          test -f "release/MerlinDriver-$VERSION.deb"
+
+      - name: Guardar instaladores Linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlin-driver-linux
+          path: |
+            release/MerlinDriver-*.AppImage
+            release/MerlinDriver-*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  publicar:
+    name: Publicar release com os 4 instaladores
+    needs: [testes, build-windows, build-linux]
+    if: ${{ github.event_name == 'release' || inputs.publicar }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o código (para as notas da release)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Baixar os instaladores gerados
+        uses: actions/download-artifact@v4
+        with:
+          path: instaladores
+          merge-multiple: true
+
+      - name: Criar a release (se não existir) e anexar os instaladores
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.testes.outputs.version }}
+          TAG: ${{ needs.testes.outputs.tag }}
+          RASCUNHO: ${{ inputs.rascunho }}
+        run: |
+          set -euo pipefail
+          ls -lh instaladores/
+          arquivos=(
+            "instaladores/MerlinDriver-Setup-$VERSION.exe"
+            "instaladores/MerlinDriver-Setup-$VERSION.msi"
+            "instaladores/MerlinDriver-$VERSION.AppImage"
+            "instaladores/MerlinDriver-$VERSION.deb"
+          )
+          for f in "${arquivos[@]}"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Instalador ausente: $f"
+              exit 1
+            fi
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG já existe; anexando/atualizando os instaladores."
+          else
+            echo "Criando release $TAG..."
+            node scripts/release-notes.mjs "$VERSION" notas-release.md
+            args=(--title "Merlin Driver $VERSION" --notes-file notas-release.md --target "$GITHUB_SHA")
+            if [[ "$RASCUNHO" == "true" ]]; then
+              args+=(--draft)
+            fi
+            gh release create "$TAG" "${args[@]}"
+          fi
+
+          gh release upload "$TAG" "${arquivos[@]}" --clobber
+          echo "Release $TAG publicada com os 4 instaladores:"
+          gh release view "$TAG" --json url --jq .url

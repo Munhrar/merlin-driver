@@ -1556,3 +1556,19 @@ input {
     grid-template-columns: minmax(220px, 1fr) 92px 170px 250px;
   }
 }
+
+.up-auto {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(56, 189, 248, 0.06);
+}
+.up-auto-status {
+  font-size: 12px;
+  color: var(--faint);
+  line-height: 1.5;
+}

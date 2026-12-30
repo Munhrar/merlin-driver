@@ -50,7 +50,7 @@ interface UploadSnapshot {
   message?: string;
 }
 
-type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'installing' | 'error';
+type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'ready' | 'deferred' | 'waiting-close' | 'installing' | 'error';
 
 interface UpdateView {
   current: string;
@@ -65,6 +65,9 @@ interface UpdateView {
   progressDone: number;
   progressTotal: number;
   error: string;
+  autoUpdate: boolean;
+  autoStatus: string;
+  closeCountdownEndsAt: number;
 }
 
 interface VirtualDriveInfo {
@@ -784,7 +787,7 @@ function fmtDate(unix: number): string {
 }
 
 function updateBanner(u: UpdateView): string {
-  const busy = u.phase === 'downloading' || u.phase === 'verifying' || u.phase === 'installing';
+  const busy = ['downloading', 'verifying', 'ready', 'deferred', 'waiting-close', 'installing'].includes(u.phase);
   if (!u.available && !busy) return '';
   if (u.phase === 'downloading') {
     const total = u.progressTotal || u.size || 0;
@@ -798,9 +801,15 @@ function updateBanner(u: UpdateView): string {
       </div>
     </div>`;
   }
-  if (u.phase === 'verifying' || u.phase === 'installing') {
-    const label = u.phase === 'verifying' ? 'Conferindo integridade (SHA-256)…' : `Instalando a atualização v${esc(u.latest || '')}…`;
-    const sub = u.phase === 'verifying' ? 'Validando o instalador baixado antes de executar.' : 'O Merlin Driver vai fechar, aplicar a atualização e reabrir sozinho em instantes.';
+  if (u.phase === 'verifying' || u.phase === 'installing' || u.phase === 'ready' || u.phase === 'deferred' || u.phase === 'waiting-close') {
+    const label = u.phase === 'verifying' ? 'Conferindo integridade (SHA-256)…'
+      : u.phase === 'waiting-close' ? `O Merlin Driver vai fechar para instalar a v${esc(u.latest || '')}…`
+      : u.phase === 'deferred' ? `Atualização v${esc(u.latest || '')} baixada — instalação adiada`
+      : u.phase === 'ready' ? `Atualização v${esc(u.latest || '')} pronta`
+      : `Instalando a atualização v${esc(u.latest || '')}…`;
+    const sub = u.phase === 'verifying' ? 'Validando o instalador baixado antes de executar.'
+      : u.phase === 'deferred' ? esc(u.autoStatus)
+      : 'O Merlin Driver fecha, instala a nova versão removendo a antiga e reabre sozinho. Seu login salvo, configurações e arquivos são mantidos.';
     return `<div class="update-banner busy">
       <div class="ub-ic"><span class="spin"></span></div>
       <div class="ub-main">
@@ -825,7 +834,7 @@ function updateBanner(u: UpdateView): string {
   if (u.available) {
     const kindLabel = u.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
     const meta = [kindLabel, fmtBytes(u.size), u.publishedAt ? `publicada em ${fmtDate(u.publishedAt)}` : ''].filter(Boolean).join(' · ');
-    const sub = u.notes ? `${esc(u.notes)} ` : 'Baixe pelo próprio Telegram, com verificação de integridade e instalação automática. ';
+    const sub = u.notes ? `${esc(u.notes)} ` : u.autoUpdate ? 'Ela será baixada e instalada em silêncio, removendo a versão antiga e mantendo seu login. ' : 'Baixe pelo próprio Telegram, com verificação de integridade e instalação automática. ';
     return `<div class="update-banner">
       <div class="ub-ic">${ic('rocket', 20)}</div>
       <div class="ub-main">
@@ -1462,7 +1471,7 @@ function renderUpdatePanel(st: UiState, force = false): void {
   lastPanelJson = key;
   root.classList.remove('hidden');
   const u = st.update;
-  const busy = u.phase === 'downloading' || u.phase === 'verifying' || u.phase === 'installing';
+  const busy = ['downloading', 'verifying', 'ready', 'deferred', 'waiting-close', 'installing'].includes(u.phase);
   const kindLabel = u.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
   let status: string;
   if (u.phase === 'downloading') {
@@ -1473,10 +1482,11 @@ function renderUpdatePanel(st: UiState, force = false): void {
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="up-card-sub">${fmtBytes(u.progressDone)} de ${fmtBytes(total)} · ${pct}% · direto do canal no Telegram</div>
     </div>`;
-  } else if (u.phase === 'verifying' || u.phase === 'installing') {
+  } else if (u.phase === 'verifying' || u.phase === 'installing' || u.phase === 'ready' || u.phase === 'deferred' || u.phase === 'waiting-close') {
+    const badge = u.phase === 'verifying' ? 'Conferindo SHA-256' : u.phase === 'waiting-close' ? 'Fechando para instalar' : u.phase === 'deferred' ? 'Instalação adiada' : u.phase === 'ready' ? 'Pronta para instalar' : 'Instalando';
     status = `<div class="up-card busy">
-      <div class="up-card-head"><span class="up-badge"><span class="spin"></span> ${u.phase === 'verifying' ? 'Conferindo SHA-256' : 'Instalando'}</span><b>v${esc(u.latest || '')}</b></div>
-      <div class="up-card-sub">${u.phase === 'verifying' ? 'Validando o instalador baixado…' : 'O app vai fechar e reabrir atualizado em instantes.'}</div>
+      <div class="up-card-head"><span class="up-badge"><span class="spin"></span> ${badge}</span><b>v${esc(u.latest || '')}</b></div>
+      <div class="up-card-sub">${esc(u.autoStatus)} O login salvo, as configurações e a pasta de arquivos são mantidos; só a versão antiga do programa é removida.</div>
     </div>`;
   } else if (u.available) {
     const err = u.phase === 'error' && u.error ? `<div class="alert alert-error" style="margin:12px 0 0">${ic('alert', 15)}<div>${esc(u.error)}</div></div>` : '';
@@ -1523,11 +1533,18 @@ function renderUpdatePanel(st: UiState, force = false): void {
       </div>
       <button class="up-close" data-uaction="close" title="Fechar" aria-label="Fechar">${ic('close', 18)}</button>
     </div>
-    <p class="up-desc">As atualizações viajam pelo <b>próprio canal do Telegram</b>: o instalador fica em uma área reservada (fora da lista de arquivos) e a verificação lê só os metadados até existir uma versão mais nova.</p>
+    <p class="up-desc">As atualizações viajam pelo <b>próprio canal do Telegram</b>: o instalador fica em uma área reservada (fora da lista de arquivos). Com a autoatualização ligada, a nova versão é baixada em segundo plano, conferida pelo SHA-256 e instalada em silêncio, removendo a antiga — <b>seu login salvo, configurações, índice e arquivos são mantidos</b>.</p>
+    <div class="up-auto">
+      <label class="toggle" title="Baixar e instalar novas versões automaticamente">
+        <input type="checkbox" data-uaction-change="auto-toggle" ${u.autoUpdate ? 'checked' : ''} />
+        <span class="track"></span><span><b>Autoatualização silenciosa</b></span>
+      </label>
+      <div class="up-auto-status">${esc(u.autoStatus)}</div>
+    </div>
     ${status}
     <div class="up-actions">
       <button class="btn btn-ghost" data-uaction="check" ${updateChecking || busy || st.uploading ? 'disabled' : ''}>${updateChecking ? '<span class="spin"></span> Verificando…' : `${ic('refresh', 15)} Verificar atualizações`}</button>
-      <span class="up-hint">Checagem automática ao sincronizar</span>
+      <span class="up-hint">Checagem ao sincronizar e a cada 30 minutos</span>
     </div>
     <div class="up-publish">
       <div class="up-publish-title">${ic('update', 15)} Publicar uma atualização</div>
@@ -1572,6 +1589,11 @@ async function handleUpdateAction(kind: string): Promise<void> {
   }
   if (kind === 'publish') {
     await publishUpdateFlow();
+    return;
+  }
+  if (kind === 'close-install' || kind === 'close-postpone') {
+    hideCloseRequest();
+    await invoke('update:close-response', kind === 'close-postpone' ? 'postpone' : 'install').catch(() => undefined);
   }
 }
 
@@ -1589,6 +1611,46 @@ function resetLocalUi(): void {
   lastUpload = null;
   updateChecking = false;
   closeUpdatePanel();
+}
+
+// Aviso de fechamento da autoatualizacao: contagem regressiva + adiar.
+let closeCountdownTimer: number | null = null;
+function hideCloseRequest(): void {
+  if (closeCountdownTimer) {
+    window.clearInterval(closeCountdownTimer);
+    closeCountdownTimer = null;
+  }
+  const root = document.querySelector<HTMLElement>('#modal');
+  if (root) {
+    root.classList.add('hidden');
+    root.innerHTML = '';
+  }
+}
+function showCloseRequest(version: string, seconds: number): void {
+  const root = document.querySelector<HTMLElement>('#modal');
+  if (!root) return;
+  let remain = Math.max(1, Math.floor(seconds));
+  const draw = () => {
+    root.classList.remove('hidden');
+    root.innerHTML = `<div class="modal" role="alertdialog" aria-modal="true" aria-label="Atualização pronta para instalar">
+      <h3>Atualização v${esc(version)} pronta</h3>
+      <p>O Merlin Driver precisa fechar para instalar a nova versão e remover a antiga. Ele fecha sozinho em <b>${remain}s</b> e reabre atualizado. <b>Seu login salvo, configurações e arquivos são mantidos.</b></p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" data-uaction="close-postpone">Adiar 1 hora</button>
+        <button class="btn btn-primary" data-uaction="close-install">Fechar e instalar agora</button>
+      </div>
+    </div>`;
+  };
+  draw();
+  if (closeCountdownTimer) window.clearInterval(closeCountdownTimer);
+  closeCountdownTimer = window.setInterval(() => {
+    remain -= 1;
+    if (remain <= 0) {
+      hideCloseRequest();
+      return;
+    }
+    draw();
+  }, 1000);
 }
 
 // ---------- eventos do processo principal ----------
@@ -1624,6 +1686,17 @@ function wireEvents(): void {
 
   document.addEventListener('change', async (e) => {
     const input = e.target as HTMLInputElement;
+    if (input && input.dataset.uactionChange === 'auto-toggle') {
+      try {
+        await invoke('update:set-auto', input.checked);
+        toast('info', input.checked ? 'Autoatualização silenciosa ligada.' : 'Autoatualização desligada. Você instala manualmente pelo painel.');
+      } catch (err) {
+        toast('error', cleanErr(err));
+      }
+      lastPanelJson = '';
+      await refresh(true);
+      return;
+    }
     if (!input || input.dataset.action !== 'folder-toggle') return;
     const folder = input.dataset.folder || '';
     const selected = input.checked;
@@ -1749,6 +1822,10 @@ function wireEvents(): void {
       }
       case 'toast': {
         toast(evt.kind || 'info', evt.message || '');
+        break;
+      }
+      case 'update:close-request': {
+        showCloseRequest(String(evt.version || ''), Number(evt.seconds || 30));
         break;
       }
       case 'state': {

@@ -474,6 +474,19 @@ npm run dist:linux # AppImage + .deb em release/
 # ou só AppImage: npm run dist:linux:appimage
 ```
 
+### Build automático no GitHub
+
+O workflow `.github/workflows/build-linux.yml` gera o AppImage e o `.deb` em um runner Linux do GitHub Actions. Ele roda automaticamente quando uma release é publicada e anexa `MerlinDriver-<versão>.AppImage` e `MerlinDriver-<versão>.deb` a essa release.
+
+Antes do primeiro uso, crie os dois secrets do repositório em **Settings > Secrets and variables > Actions > New repository secret**:
+
+- `MERLIN_API_ID`: número do `api_id` obtido em https://my.telegram.org.
+- `MERLIN_API_HASH`: `api_hash` correspondente, com 32 caracteres hexadecimais.
+
+Durante o build, o workflow cria um `config.local.json` temporário a partir desses secrets. Os valores nunca devem ser colocados no código, no README ou em um `config.local.json` versionado; se algum secret estiver ausente, o workflow para com uma mensagem indicando o que criar.
+
+Para disparar manualmente, abra **Actions > Build Linux (AppImage e .deb) > Run workflow**. Informe a tag de uma release já existente para anexar os dois arquivos a ela; deixando a tag vazia, o build apenas gera os arquivos e os disponibiliza como artefato da execução.
+
 O logo sai de `merlin-driver-logo-pack.zip` (na raiz do projeto): `scripts/apply-logo.mjs` limpa `brand/`, extrai os 15 arquivos do pacote (ícones PNG/SVG/ICO, wordmarks claro/escuro e preview), valida a entrada 256×256 do `.ico` e copia `merlin-driver.ico` → `build/icon.ico` e `merlin-driver-icon-512.png` → `build/icon.png`. O build copia `brand/merlin-driver-icon-256.png` → `dist/renderer/logo-mark.png` (ícone da janela e do painel de atualizações) e `brand/merlin-driver-logo-dark.png` → `dist/renderer/logo-wordmark.png` (marca da tela de login). O `prepare-resources` também aplica o logo automaticamente se ele estiver ausente.
 
 Scripts úteis:

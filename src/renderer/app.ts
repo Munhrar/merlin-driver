@@ -59,7 +59,7 @@ interface UpdateView {
   available: boolean;
   notes: string;
   publishedAt: number;
-  kind: 'nsis' | 'msi' | null;
+  kind: 'nsis' | 'msi' | 'appimage' | 'deb' | null;
   size: number;
   phase: UpdatePhase;
   progressDone: number;
@@ -81,6 +81,8 @@ interface VirtualDriveInfo {
 
 interface UiState {
   version: string;
+  platform: 'windows' | 'linux' | 'other';
+  sessionSecure: boolean;
   apiConfigured: boolean;
   apiError: string;
   loggedIn: boolean;
@@ -91,6 +93,7 @@ interface UiState {
   helperReady: boolean;
   helperError: string;
   syncing: boolean;
+  syncingManual: boolean;
   syncError: string;
   files: FileView[];
   folders: FolderView[];
@@ -350,6 +353,11 @@ function loginKey(): string {
   return JSON.stringify([authTab, authBusy, authError, phoneSent, codeSent, a?.qrDataUrl, a?.waitingPassword, a?.passwordScope, a?.passwordHint, a?.waitingCode, !!S?.apiConfigured]);
 }
 
+function installerKindLabel(kind: string | null | undefined): string {
+  return kind === 'msi' ? 'MSI' : kind === 'appimage' ? 'AppImage' : kind === 'deb' ? 'pacote .deb' : 'NSIS (.exe)';
+}
+const isLinux = (): boolean => S?.platform === 'linux';
+
 function renderLogin(force = false): void {
   const view = $('#login-view');
   view.classList.remove('hidden');
@@ -360,22 +368,27 @@ function renderLogin(force = false): void {
   lastLoginKey = key;
   const a = S.auth;
 
+  const linux = isLinux();
   const brand = `
     <div class="login-brand">
       <div class="login-logo">
         <img class="login-logo-wordmark" src="logo-wordmark.png" alt="Merlin Driver — Seus arquivos, como mágica." draggable="false" />
       </div>
       <div>
-        <h1 class="login-headline">Seu Telegram,<br/><span>como um disco</span> no Windows.</h1>
-        <p class="login-sub">O Merlin Driver guarda seus arquivos em um canal privado do Telegram e mostra tudo no Explorer como placeholders nativos — sem ocupar espaço até você abrir.</p>
+        <h1 class="login-headline">Seu Telegram,<br/><span>como um disco</span> no ${linux ? 'Linux' : 'Windows'}.</h1>
+        <p class="login-sub">${linux
+          ? 'O Merlin Driver guarda seus arquivos em um canal privado do Telegram e sincroniza uma pasta no seu computador — o conteúdo só é baixado quando você abre ou fixa o arquivo.'
+          : 'O Merlin Driver guarda seus arquivos em um canal privado do Telegram e mostra tudo no Explorer como placeholders nativos — sem ocupar espaço até você abrir.'}</p>
         <div class="login-points">
           <div class="login-point"><span class="pt-ic">${ic('cloud', 15)}</span><div><b>Zero conteúdo no disco.</b> A sincronização traz só metadados (nome, tamanho, hash e partes).</div></div>
           <div class="login-point"><span class="pt-ic">${ic('archive', 15)}</span><div><b>Tudo no lugar certo.</b> Fotos, vídeos, músicas, documentos, aplicativos e compactados são separados em pastas automaticamente ao importar.</div></div>
           <div class="login-point"><span class="pt-ic">${ic('erase', 15)}</span><div><b>Liberar espaço de verdade.</b> Apaga a cópia local e mantém o arquivo no Telegram.</div></div>
-          <div class="login-point"><span class="pt-ic">${ic('shield', 15)}</span><div><b>Seguro por padrão.</b> Sessão cifrada pelo cofre do Windows (DPAPI). Login só por QR Code ou código oficial — o app nunca pede sua senha.</div></div>
+          <div class="login-point"><span class="pt-ic">${ic('shield', 15)}</span><div><b>Seguro por padrão.</b> ${linux
+            ? (S.sessionSecure ? 'Sessão cifrada pelo chaveiro do sistema (GNOME Keyring/KWallet).' : 'Sem chaveiro do sistema nesta sessão: o login fica em arquivo só seu (permissão 0600).')
+            : 'Sessão cifrada pelo cofre do Windows (DPAPI).'} Login só por QR Code ou código oficial — o app nunca pede sua senha.</div></div>
         </div>
       </div>
-      <div class="login-foot">v${esc(S.version)} · Windows 10/11 x64 · pasta em volume NTFS · seu Telegram é o único armazenamento</div>
+      <div class="login-foot">v${esc(S.version)} · ${linux ? 'Linux x64 (AppImage/.deb) · pasta sincronizada' : 'Windows 10/11 x64 · pasta em volume NTFS'} · seu Telegram é o único armazenamento</div>
     </div>`;
 
   let panel = '';
@@ -708,7 +721,7 @@ function fileRow(f: FileView): string {
 function folderBlock(folder: FolderView, files: FileView[]): string {
   const open = !collapsed.has(folder.name);
   const actions = folder.localOnly
-    ? `<span class="ws-sub" title="Esta pasta foi criada no Explorer. Os arquivos que você colocar aqui são enviados automaticamente para o Merlin Driver.">${ic('cloud', 12)} Envio automático ativo</span>`
+    ? `<span class="ws-sub" title="Esta pasta foi criada no gerenciador de arquivos. Os arquivos que você colocar aqui são enviados automaticamente para o Merlin Driver.">${ic('cloud', 12)} Envio automático ativo</span>`
     : folder.selected
       ? [
           `<button class="btn btn-soft btn-sm" data-action="pin-folder" data-rel="${esc(folder.name)}" title="Manter esta pasta no dispositivo (fixa e baixa tudo)">${ic('pin', 13)} Manter</button>`,
@@ -718,14 +731,14 @@ function folderBlock(folder: FolderView, files: FileView[]): string {
   const rows = open
     ? files.length
       ? files.map(fileRow).join('')
-      : `<div class="ws-sub" style="padding:8px 12px 10px 44px">Pasta local aguardando arquivos — o que você criar aqui pelo Explorer será enviado e indexado automaticamente.</div>`
+      : `<div class="ws-sub" style="padding:8px 12px 10px 44px">Pasta local aguardando arquivos — o que você criar aqui pelo gerenciador de arquivos será enviado e indexado automaticamente.</div>`
     : '';
   const cat = CATEGORY_META[folder.name];
   const folderIcon = cat
     ? `<span class="f-icon f-icon-cat" style="color:${cat.color};background:${cat.bg};border-color:${cat.border}">${ic(cat.icon, 16)}</span>`
     : `<span class="f-icon">${ic('folder', 16)}</span>`;
   const stateCell = folder.localOnly
-    ? `<span class="ws-sub" title="Pasta criada no Explorer, ainda sem arquivos enviados">Local</span>`
+    ? `<span class="ws-sub" title="Pasta criada no gerenciador de arquivos, ainda sem arquivos enviados">Local</span>`
     : `<label class="toggle" title="Sincronizar esta pasta neste computador">
         <input type="checkbox" data-action="folder-toggle" data-folder="${esc(folder.name)}" ${folder.selected ? 'checked' : ''} />
         <span class="track"></span><span>${folder.selected ? 'Sincronizada' : 'Desmarcada'}</span>
@@ -832,7 +845,7 @@ function updateBanner(u: UpdateView): string {
     </div>`;
   }
   if (u.available) {
-    const kindLabel = u.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
+    const kindLabel = installerKindLabel(u.kind);
     const meta = [kindLabel, fmtBytes(u.size), u.publishedAt ? `publicada em ${fmtDate(u.publishedAt)}` : ''].filter(Boolean).join(' · ');
     const sub = u.notes ? `${esc(u.notes)} ` : u.autoUpdate ? 'Ela será baixada e instalada em silêncio, removendo a versão antiga e mantendo seu login. ' : 'Baixe pelo próprio Telegram, com verificação de integridade e instalação automática. ';
     return `<div class="update-banner">
@@ -883,24 +896,31 @@ function renderMain(st: UiState, force = false): void {
     folderCard = `<div class="stat-card card folder-card empty-root">
       <div class="stat-label">${ic('folder', 13)} Pasta local</div>
       <div class="stat-value small">Escolha onde o Merlin Driver vai guardar os arquivos</div>
-      <div class="stat-sub">Sugestão: ${esc(st.defaultRootSuggestion)} — ou outro disco NTFS (F:, G:…).</div>
+      <div class="stat-sub">Sugestão: ${esc(st.defaultRootSuggestion)}${isLinux() ? ' — ou outra pasta na sua área de usuário.' : ' — ou outro disco NTFS (F:, G:…).'}</div>
       <button class="btn btn-primary btn-sm" data-action="root-choose">${ic('folderPlus', 14)} Escolher pasta</button>
     </div>`;
   } else {
     const drv = st.drive;
-    const driveSub = drv?.mounted
-      ? `Unidade virtual <b>${esc(drv.letter)}:</b> “${esc(drv.label)}” no Windows Explorer${drv.persistent ? '' : ' (temporária)'}`
-      : drv?.error
-        ? `Unidade virtual: ${esc(drv.error)}`
-        : 'Montando unidade virtual na primeira letra livre do Windows…';
+    const linux = isLinux();
+    const driveSub = linux
+      ? 'Pasta sincronizada no Linux — sem placeholder nativo nesta etapa: arquivo não baixado só aparece aqui no app e no painel web.'
+      : drv?.mounted
+        ? `Unidade virtual <b>${esc(drv.letter)}:</b> “${esc(drv.label)}” no Windows Explorer${drv.persistent ? '' : ' (temporária)'}`
+        : drv?.error
+          ? `Unidade virtual: ${esc(drv.error)}`
+          : 'Montando unidade virtual na primeira letra livre do Windows…';
     folderCard = `<div class="stat-card card folder-card">
-      <div class="stat-label">${ic('folder', 13)} Pasta local e unidade virtual</div>
+      <div class="stat-label">${ic('folder', 13)} ${linux ? 'Pasta sincronizada' : 'Pasta local e unidade virtual'}</div>
       <div class="stat-value" title="${esc(st.rootPath)}">${esc(st.rootPath)}</div>
-      <div class="stat-sub">${st.helperReady ? 'Provedor CfAPI conectado · placeholders ativos' : st.helperError ? 'Provedor CfAPI com erro' : 'Iniciando provedor CfAPI…'}</div>
+      <div class="stat-sub">${linux
+        ? (st.helperReady ? 'Pasta sincronizada ativa · download sob demanda pelo app/painel' : st.helperError ? 'Pasta sincronizada com erro' : 'Preparando pasta sincronizada…')
+        : (st.helperReady ? 'Provedor CfAPI conectado · placeholders ativos' : st.helperError ? 'Provedor CfAPI com erro' : 'Iniciando provedor CfAPI…')}</div>
       <div class="stat-sub" style="margin-top:4px">${ic('drive', 12)} ${driveSub}</div>
-      <div class="stat-sub" style="margin-top:4px">${ic('info', 12)} Arquivos colocados aqui são enviados à nuvem do Telegram e a cópia dentro do Merlin Driver é apagada após o envio — seu original fora daqui não é afetado. <b>Copiar e colar</b> é o recomendado para manter o original; recortar e colar também funciona.</div>
+      <div class="stat-sub" style="margin-top:4px">${ic('info', 12)} ${linux
+        ? 'Arquivos colocados aqui são enviados à nuvem do Telegram e a cópia local é mantida, organizada na pasta da categoria. Use <b>Liberar espaço</b> para apagar a cópia local sem tocar na nuvem.'
+        : 'Arquivos colocados aqui são enviados à nuvem do Telegram e a cópia dentro do Merlin Driver é apagada após o envio — seu original fora daqui não é afetado. <b>Copiar e colar</b> é o recomendado para manter o original; recortar e colar também funciona.'}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
-        <button class="btn btn-primary btn-sm" data-action="open-drive" ${drv?.mounted ? '' : 'disabled'}>${ic('drive', 14)} Abrir ${drv?.mounted ? `${esc(drv.letter)}:` : 'unidade'}</button>
+        <button class="btn btn-primary btn-sm" data-action="open-drive" ${drv?.mounted ? '' : 'disabled'}>${ic('drive', 14)} ${linux ? 'Abrir pasta' : `Abrir ${drv?.mounted ? `${esc(drv.letter)}:` : 'unidade'}`}</button>
         <button class="btn btn-ghost btn-sm" data-action="root-choose">${ic('folderPlus', 14)} Alterar pasta</button>
       </div>
     </div>`;
@@ -914,22 +934,22 @@ function renderMain(st: UiState, force = false): void {
     healthClass = 'bad';
     healthText = 'Erro na sincronização';
     healthSub = st.syncError;
-  } else if (st.syncing) {
+  } else if (st.syncingManual) {
     healthClass = 'busy';
     healthText = 'Sincronizando metadados…';
     healthSub = 'Lendo apenas as legendas do canal';
   } else if (st.helperError) {
     healthClass = 'bad';
-    healthText = 'Provedor CfAPI inativo';
+    healthText = isLinux() ? 'Pasta sincronizada inacessível' : 'Provedor CfAPI inativo';
     healthSub = st.helperError;
   } else if (st.rootPath && !st.helperReady) {
     healthClass = 'busy';
-    healthText = 'Iniciando provedor…';
-    healthSub = 'Conectando o filtro de nuvem do Windows';
+    healthText = isLinux() ? 'Preparando pasta…' : 'Iniciando provedor…';
+    healthSub = isLinux() ? 'Criando as pastas de categoria' : 'Conectando o filtro de nuvem do Windows';
   } else if (!st.rootPath) {
     healthClass = 'warn';
     healthText = 'Escolha uma pasta';
-    healthSub = 'Os placeholders aparecem depois disso';
+    healthSub = isLinux() ? 'A sincronização começa depois disso' : 'Os placeholders aparecem depois disso';
   } else if (st.stats.downloading > 0) {
     healthClass = 'busy';
     healthText = `Baixando ${st.stats.downloading} ${st.stats.downloading === 1 ? 'arquivo' : 'arquivos'}…`;
@@ -1021,11 +1041,11 @@ function renderMain(st: UiState, force = false): void {
         <div class="ws-title-wrap">
           <div>
             <h2 class="ws-title">Arquivos no Merlin Driver</h2>
-            <div class="ws-sub">${st.stats.files ? `${st.stats.files} ${st.stats.files === 1 ? 'arquivo' : 'arquivos'} · ${fmtBytes(st.stats.totalBytes)} · ${fmtBytes(st.stats.localBytes)} locais · separados por tipo` : 'Placeholders nativos do Windows — ocupam ~1 KB cada, sem conteúdo'}</div>
+            <div class="ws-sub">${st.stats.files ? `${st.stats.files} ${st.stats.files === 1 ? 'arquivo' : 'arquivos'} · ${fmtBytes(st.stats.totalBytes)} · ${fmtBytes(st.stats.localBytes)} locais · separados por tipo` : isLinux() ? 'Pasta sincronizada — o conteúdo baixa sob demanda ao abrir ou fixar' : 'Placeholders nativos do Windows — ocupam ~1 KB cada, sem conteúdo'}</div>
           </div>
         </div>
         <div class="ws-actions">
-          <button class="btn btn-ghost" data-action="sync" ${st.syncing || !st.rootPath ? 'disabled' : ''}>${st.syncing ? '<span class="spin"></span> Sincronizando…' : `${ic('refresh', 15)} Sincronizar`}</button>
+          <button class="btn btn-ghost" data-action="sync" ${st.syncingManual || !st.rootPath ? 'disabled' : ''} title="Sincronizar agora (a verificação automática a cada 15s continua em segundo plano)">${st.syncingManual ? '<span class="spin"></span> Sincronizando…' : `${ic('refresh', 15)} Sincronizar`}</button>
           <button class="btn btn-ghost" data-action="import-folder" ${importingBusy || st.uploading || !st.helperReady ? 'disabled' : ''}>${ic('folderPlus', 15)} Importar pasta</button>
           <button class="btn btn-primary" data-action="import-files" ${importingBusy || st.uploading || !st.helperReady ? 'disabled' : ''}>${ic('plus', 15)} Importar arquivos</button>
           <button class="btn btn-ghost" data-action="free-all" ${!st.helperReady || st.stats.localBytes === 0 ? 'disabled' : ''} title="Apagar todas as cópias locais não fixadas (a nuvem não muda)">${ic('erase', 15)} Liberar espaço</button>
@@ -1041,15 +1061,15 @@ function renderMain(st: UiState, force = false): void {
   const chLabel = st.channel ? `#${esc(st.channel.title)}` : 'canal pendente';
   $('#statusbar').innerHTML = `
     <div class="sb-group">
-      <span class="sb-item" title="${esc(st.helperError || 'Provedor CfAPI conectado')}"><span class="sb-dot ${okDot}"></span>${st.helperReady ? 'Provedor CfAPI ativo' : st.helperError ? 'Provedor CfAPI inativo' : 'Provedor CfAPI iniciando'}</span>
+      <span class="sb-item" title="${esc(st.helperError || (isLinux() ? 'Pasta sincronizada ativa' : 'Provedor CfAPI conectado'))}"><span class="sb-dot ${okDot}"></span>${isLinux() ? (st.helperReady ? 'Pasta sincronizada ativa' : st.helperError ? 'Pasta sincronizada com erro' : 'Pasta sincronizada preparando') : (st.helperReady ? 'Provedor CfAPI ativo' : st.helperError ? 'Provedor CfAPI inativo' : 'Provedor CfAPI iniciando')}</span>
       <span class="sb-item">${ic('cloud', 12)} ${chLabel}</span>
-      ${st.drive?.mounted ? `<button class="btn btn-soft btn-sm" data-action="open-drive" style="height:24px;padding:0 8px;font-size:11.5px" title="Abrir a unidade virtual do Merlin Driver no Explorer">${ic('drive', 11)} ${esc(st.drive.letter)}:</button>` : ''}
-      <span class="sb-item">${st.syncing ? 'Sincronizando metadados…' : st.stats.downloading ? `Baixando ${st.stats.downloading}…` : 'Sem downloads em andamento'}</span>
+      ${st.drive?.mounted ? `<button class="btn btn-soft btn-sm" data-action="open-drive" style="height:24px;padding:0 8px;font-size:11.5px" title="${isLinux() ? 'Abrir a pasta sincronizada do Merlin Driver' : 'Abrir a unidade virtual do Merlin Driver no Explorer'}">${ic('drive', 11)} ${isLinux() ? 'Pasta' : `${esc(st.drive.letter)}:`}</button>` : ''}
+      <span class="sb-item">${st.syncingManual ? 'Sincronizando metadados…' : st.syncing ? 'Verificação automática…' : st.stats.downloading ? `Baixando ${st.stats.downloading}…` : 'Sem downloads em andamento'}</span>
     </div>
     <div class="sb-group">
       <button class="btn btn-soft btn-sm" data-action="rebuild" style="height:24px;padding:0 8px;font-size:11.5px" title="Relê as legendas do canal e reconstrói o índice local (não baixa conteúdo)">${ic('refresh', 11)} Reconstruir índice</button>
       <span class="sb-item" title="Conceito de painel web inspirado no NebulaFTP de samucamg (licença MIT); código original do Merlin Driver">Painel web inspirado no NebulaFTP (samucamg, MIT)</span>
-      <span class="sb-item">v${esc(st.version)} · índice em %APPDATA%\\Merlin Driver</span>
+      <span class="sb-item">v${esc(st.version)} · índice em ${isLinux() ? '~/.config/Merlin Driver' : '%APPDATA%\\Merlin Driver'}</span>
     </div>`;
   content.scrollTop = prevScroll;
 }
@@ -1062,7 +1082,7 @@ async function act(action: string, el: HTMLElement): Promise<void> {
       if (S?.rootPath) {
         const ok = await showModal({
           title: 'Alterar pasta do Merlin Driver',
-          text: 'Os placeholders da pasta antiga serão removidos e a pasta será desregistrada do filtro de nuvem do Windows. Arquivos já baixados viram arquivos normais e continuam lá; nada é apagado do Telegram. O catálogo será remontado na nova pasta.',
+          text: isLinux() ? 'A pasta antiga continua como está (nada é apagado do Telegram nem do disco). O catálogo será remontado na nova pasta e os arquivos fixados serão baixados de novo.' : 'Os placeholders da pasta antiga serão removidos e a pasta será desregistrada do filtro de nuvem do Windows. Arquivos já baixados viram arquivos normais e continuam lá; nada é apagado do Telegram. O catálogo será remontado na nova pasta.',
           confirmLabel: 'Escolher nova pasta',
         });
         if (!ok) return;
@@ -1348,7 +1368,7 @@ async function act(action: string, el: HTMLElement): Promise<void> {
     case 'logout': {
       const ok = await showModal({
         title: 'Sair da conta do Telegram?',
-        text: 'A sessão salva (cifrada pelo cofre do Windows) será apagada. Os placeholders e arquivos já baixados continuam na pasta; para abrir arquivos ainda na nuvem será preciso entrar de novo.',
+        text: `A sessão salva (${isLinux() ? (S?.sessionSecure ? 'cifrada pelo chaveiro do sistema' : 'em arquivo só seu, permissão 0600') : 'cifrada pelo cofre do Windows'}) será apagada. Os arquivos já baixados continuam na pasta; para abrir arquivos ainda na nuvem será preciso entrar de novo.`,
         confirmLabel: 'Sair',
       });
       if (!ok) return;
@@ -1404,7 +1424,7 @@ async function installUpdateFlow(): Promise<void> {
   if (!S) return;
   const u = S.update;
   if (!u.available) return;
-  const kindLabel = u.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
+  const kindLabel = installerKindLabel(u.kind);
   const ok = await showModal({
     title: `Instalar a atualização v${u.latest}?`,
     text: `O instalador (${kindLabel}, ${fmtBytes(u.size)}) será baixado do seu canal no Telegram e conferido pelo SHA-256. Depois o Merlin Driver fecha, instala a nova versão em silêncio e reabre sozinho. Seus arquivos, conta e configurações são mantidos.`,
@@ -1433,7 +1453,7 @@ async function publishUpdateFlow(): Promise<void> {
       if (pick?.message && pick.message !== 'cancelado') toast('error', pick.message);
       return;
     }
-    const kindLabel = pick.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
+    const kindLabel = installerKindLabel(pick.kind);
     const ok = await showModal({
       title: `Publicar a versão v${pick.version}?`,
       text: `O instalador <b>${esc(pick.name)}</b> (${kindLabel}, ${fmtBytes(pick.size)}) será enviado para a área reservada do seu canal no Telegram — fora da lista de arquivos. Os outros computadores com este Merlin Driver verão o aviso de atualização e instalarão com um clique. Instaladores de versões anteriores publicados pelo app são removidos do canal.`,
@@ -1472,7 +1492,7 @@ function renderUpdatePanel(st: UiState, force = false): void {
   root.classList.remove('hidden');
   const u = st.update;
   const busy = ['downloading', 'verifying', 'ready', 'deferred', 'waiting-close', 'installing'].includes(u.phase);
-  const kindLabel = u.kind === 'msi' ? 'MSI' : 'NSIS (.exe)';
+  const kindLabel = installerKindLabel(u.kind);
   let status: string;
   if (u.phase === 'downloading') {
     const total = u.progressTotal || u.size || 0;
@@ -1548,7 +1568,7 @@ function renderUpdatePanel(st: UiState, force = false): void {
     </div>
     <div class="up-publish">
       <div class="up-publish-title">${ic('update', 15)} Publicar uma atualização</div>
-      <p>Para o dono do canal: escolha um instalador novo (<code>MerlinDriver-Setup-&lt;versão&gt;.exe</code> ou <code>.msi</code>) gerado em <code>release/</code>. Ele é enviado ao canal e passa a ser oferecido automaticamente aos outros computadores com esta conta.</p>
+      <p>Para o dono do canal: escolha um instalador novo (${isLinux() ? '<code>MerlinDriver-&lt;versão&gt;.AppImage</code> ou <code>.deb</code>' : '<code>MerlinDriver-Setup-&lt;versão&gt;.exe</code> ou <code>.msi</code>'}) gerado em <code>release/</code>. Ele é enviado ao canal e passa a ser oferecido automaticamente aos computadores ${isLinux() ? 'Linux' : 'Windows'} com esta conta (o manifesto do outro sistema não é afetado).</p>
       <button class="btn btn-soft btn-sm" data-uaction="publish" ${st.uploading || !st.loggedIn ? 'disabled' : ''}>${ic('update', 13)} Escolher instalador…</button>
       ${publishProgress}
     </div>

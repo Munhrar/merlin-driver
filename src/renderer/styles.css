@@ -814,7 +814,8 @@ input {
 .folder-row,
 .file-row {
   display: grid;
-  grid-template-columns: minmax(260px, 1fr) 104px 186px 288px;
+  /* acoes em max-content: os 5 botoes nunca invadem a coluna do selo de estado */
+  grid-template-columns: minmax(180px, 1fr) 96px minmax(140px, 186px) max-content;
   align-items: center;
   gap: 12px;
   padding: 0 20px;
@@ -958,6 +959,7 @@ input {
   letter-spacing: 0.02em;
 }
 .file-name {
+  display: block;
   font-size: 13.5px;
   font-weight: 500;
   overflow: hidden;
@@ -1270,6 +1272,7 @@ input {
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 .size-cell {
   font-size: 13px;
@@ -1279,9 +1282,13 @@ input {
 }
 .state-cell {
   min-width: 0;
+  overflow: hidden;
 }
 .badge {
   display: inline-flex;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   align-items: center;
   gap: 6px;
   height: 24px;
@@ -1353,6 +1360,12 @@ input {
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
+  flex-wrap: nowrap;
+  min-width: max-content;
+}
+.actions-cell .btn {
+  flex: none;
+  white-space: nowrap;
 }
 .pin-flag {
   color: var(--amber);
@@ -1553,7 +1566,7 @@ input {
   .file-head,
   .folder-row,
   .file-row {
-    grid-template-columns: minmax(220px, 1fr) 92px 170px 250px;
+    grid-template-columns: minmax(150px, 1fr) 84px minmax(120px, 160px) max-content;
   }
 }
 
@@ -1571,4 +1584,11 @@ input {
   font-size: 12px;
   color: var(--faint);
   line-height: 1.5;
+}
+
+/* cartao da pasta: textos explicativos quebram linha em vez de truncar */
+.folder-card .stat-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
 }

@@ -6,7 +6,14 @@
 
 Telegram e Google Drive como armazenamento em nuvem, numa lista só. No **Windows**, **placeholders nativos** (Cloud Files API / CfAPI): os arquivos aparecem no Explorer e ocupam **quase nada** no disco até serem abertos. No **Linux** (desde a v1.3.2), uma **pasta sincronizada** com a mesma organização por categorias e download sob demanda pelo app/painel web. O conteúdo vive nas **suas próprias contas** — canal privado do Telegram e/ou pasta **Merlin Driver** no Google Drive; o Merlin Driver mantém apenas um índice local com metadados.
 
-**Novidades da v1.3.3 — Google Drive**
+**Novidades da v1.3.4 — correção da janela vazia + limpeza da release**
+
+- **Correção importante:** a v1.3.3 podia abrir com a **janela totalmente escura/vazia** (só o fundo, sem conteúdo). A causa era interna: a lista de provedores (Telegram/Google Drive) era guardada no formato errado e a montagem do estado da tela falhava antes de qualquer tela aparecer. Corrigido — a tela principal/login abre normalmente, com o cartão **Provedores de armazenamento**.
+- **A tela nunca mais fica vazia:** abertura mostra uma tela inicial de carregamento; se algo falhar ao carregar o estado, aparece o erro com botão **Tentar de novo**. Erro de um provedor (ex.: Google Drive indisponível) vira aviso no cartão dele e não derruba o app — o Telegram segue funcionando.
+- **Limpeza automática da pasta `release/`:** ao gerar uma nova versão (`npm run dist`, `dist:nsis`, `dist:msi`, `dist:linux`, `dist:linux:appimage`), os instaladores e blockmaps de **versões anteriores** são apagados antes do build (`MerlinDriver-Setup-<versão>.exe/.msi`, `MerlinDriver-<versão>.AppImage/.deb` e `.blockmap` correspondentes). Outros arquivos e subpastas da `release/` não são tocados.
+- **Release em 1 clique no GitHub:** o workflow **Lançar versão (Windows + Linux)** roda os testes, gera os 4 instaladores (`.exe`, `.msi`, AppImage e `.deb`) nos servidores do GitHub e publica a release sozinho, com as notas tiradas destas novidades. Nada de digitar comandos nem subir instalador na mão — veja [Lançar versão nova em 1 clique](#lançar-versão-nova-em-1-clique-github-actions).
+
+**Inclui a v1.3.3 — Google Drive**
 
 - **Dois provedores, uma lista só:** Telegram e **Google Drive** convivem nas mesmas categorias, com selo de origem em cada arquivo. Placeholders CfAPI (Windows), pasta sincronizada (Linux), painel web com streaming, renomear/lixeira/excluir, manter neste dispositivo, liberar espaço e sincronização seletiva funcionam para os dois.
 - **Conectar pelo cartão Provedores:** login oficial OAuth no navegador do sistema (PKCE), tokens cifrados no cofre do sistema (DPAPI/chaveiro) e nunca em texto puro. Desconectar apaga só o token deste computador — os arquivos remotos ficam. Dá para usar só o Google Drive, sem Telegram.
@@ -82,7 +89,7 @@ Telegram e Google Drive como armazenamento em nuvem, numa lista só. No **Window
 - **Login oficial:** apenas QR Code ou código enviado pelo Telegram. O app nunca pede nem armazena a senha da conta (a senha 2FA é usada só na memória quando existe). A sessão é guardada cifrada pelo cofre do sistema (DPAPI no Windows; chaveiro GNOME/KWallet no Linux, com fallback `0600` documentado).
 - **Pasta local:** no Windows, qualquer volume NTFS local (ex.: `C:\`, `F:\`, `G:\`); no Linux, qualquer pasta gravável na sua área de usuário (ex.: `~/Merlin Driver`).
 
-> **Escopo da v1.3.3:** Windows completo (placeholders CfAPI, unidade virtual na primeira letra livre, NSIS/MSI) + **Linux etapa 1** (AppImage/.deb, pasta sincronizada sem placeholder nativo, painel web, autoatualização do AppImage) + espelho do canal principal, importação, envio automático da pasta, renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação à nuvem; não há SFTP, múltiplos usuários/contas, macOS nem Android nesta entrega (veja [Limitações](#limitações-da-v13)).
+> **Escopo da v1.3.4:** Windows completo (placeholders CfAPI, unidade virtual na primeira letra livre, NSIS/MSI) + **Linux etapa 1** (AppImage/.deb, pasta sincronizada sem placeholder nativo, painel web, autoatualização do AppImage) + espelho do canal principal, importação, envio automático da pasta, renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação à nuvem; não há SFTP, múltiplos usuários/contas, macOS nem Android nesta entrega (veja [Limitações](#limitações-da-v13)).
 
 ---
 
@@ -101,14 +108,14 @@ Os instaladores ficam na pasta `release/` após o build:
 
 | Arquivo | Formato |
 |---|---|
-| `release/MerlinDriver-Setup-1.3.3.exe` | Windows — instalador NSIS (recomendado) |
-| `release/MerlinDriver-Setup-1.3.3.msi` | Windows — pacote MSI |
-| `release/MerlinDriver-1.3.3.AppImage` | Linux — AppImage (recomendado; autoatualiza) |
-| `release/MerlinDriver-1.3.3.deb` | Linux — pacote Debian/Ubuntu |
+| `release/MerlinDriver-Setup-1.3.4.exe` | Windows — instalador NSIS (recomendado) |
+| `release/MerlinDriver-Setup-1.3.4.msi` | Windows — pacote MSI |
+| `release/MerlinDriver-1.3.4.AppImage` | Linux — AppImage (recomendado; autoatualiza) |
+| `release/MerlinDriver-1.3.4.deb` | Linux — pacote Debian/Ubuntu |
 
 ### 2.1 Pelo `.exe` (NSIS)
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.3.exe`.
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.4.exe`.
 2. **Aviso do SmartScreen:** o instalador não é assinado digitalmente. O Windows pode mostrar "O Windows protegeu o computador". Clique em **Mais informações → Executar assim mesmo**.
 3. Escolha a pasta de instalação (por padrão, algo como `C:\Users\<você>\AppData\Local\Programs\Merlin Driver`) e siga o assistente.
 4. O instalador cria atalhos na **Área de Trabalho** e no **Menu Iniciar** com o nome **Merlin Driver**. A instalação é por usuário (não exige administrador; o Windows pode pedir elevação apenas para registrar o atalho/desinstalador).
@@ -116,23 +123,23 @@ Os instaladores ficam na pasta `release/` após o build:
 
 ### 2.2 Pelo `.msi`
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.3.msi` ou rode:
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.4.msi` ou rode:
    ```powershell
-   msiexec /i "MerlinDriver-Setup-1.3.3.msi"
+   msiexec /i "MerlinDriver-Setup-1.3.4.msi"
    ```
 2. Idem SmartScreen: o MSI também não é assinado.
 3. Siga o assistente. Instalação por usuário, com atalho na Área de Trabalho.
 
 ### 2.3 Linux (AppImage ou .deb)
 
-- **AppImage (recomendado):** baixe `MerlinDriver-1.3.3.AppImage`, marque como executável (`chmod +x MerlinDriver-1.3.3.AppImage`) e abra. Guarde o arquivo numa pasta gravável da sua área de usuário (ex.: `~/Apps/`) para a autoatualização conseguir substituí-lo. Na maioria das distros é preciso ter o FUSE instalado (`sudo apt install libfuse2` no Ubuntu/Debian).
-- **.deb:** `sudo apt install ./MerlinDriver-1.3.3.deb`. O pacote `.deb` **não** se atualiza sozinho: baixe o `.deb` novo e instale por cima (login e dados em `~/.config/Merlin Driver` são mantidos).
+- **AppImage (recomendado):** baixe `MerlinDriver-1.3.4.AppImage`, marque como executável (`chmod +x MerlinDriver-1.3.4.AppImage`) e abra. Guarde o arquivo numa pasta gravável da sua área de usuário (ex.: `~/Apps/`) para a autoatualização conseguir substituí-lo. Na maioria das distros é preciso ter o FUSE instalado (`sudo apt install libfuse2` no Ubuntu/Debian).
+- **.deb:** `sudo apt install ./MerlinDriver-1.3.4.deb`. O pacote `.deb` **não** se atualiza sozinho: baixe o `.deb` novo e instale por cima (login e dados em `~/.config/Merlin Driver` são mantidos).
 - Diferenças para o Windows nesta etapa: **sem placeholder nativo** (arquivo não baixado só aparece no app/painel web; abrir/fixar baixa para a pasta), **sem unidade virtual** (o botão abre a pasta sincronizada) e envio automático mantém a cópia local organizada por categoria. Painel web, streaming, renomear/lixeira/excluir e sincronização seletiva funcionam igual.
 - Desinstalar: apague o AppImage (ou `sudo apt remove merlin-driver`); dados em `~/.config/Merlin Driver` e a pasta sincronizada ficam, apague manualmente se quiser remover tudo.
 
 ### 2.4 Quem já usava o "Merlin Drive" 1.0.0 ou o Merlin Driver 1.1.0
 
-- Feche o app antigo e instale o **Merlin Driver 1.3.3** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
+- Feche o app antigo e instale o **Merlin Driver 1.3.4** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
 - Na primeira execução, o Merlin Driver copia `settings.json`, `session.bin` e `index.db` de `%APPDATA%\Merlin Drive` para `%APPDATA%\Merlin Driver` (se a pasta nova ainda não tiver dados). Sua pasta local, login, arquivos fixados e pastas desmarcadas são mantidos.
 - O canal antigo da sua conta chamado **Merlin Drive** continua sendo usado e é renomeado para **Merlin Driver** (melhor esforço). Se já existir um canal próprio chamado **Merlin Driver**, ele tem preferência.
 - **Migração do layout antigo (1.0/1.1):** na primeira sincronização, o app remove as mensagens JSON de cabeçalho/parte do canal principal, limpa as legendas técnicas dos documentos, relê os arquivos do canal e recria os placeholders já nas pastas de categoria. Ex.: os arquivos de `CUMBIA` viram `Músicas/<nome>.mp3` e a pasta antiga `CUMBIA` é removida da pasta local. Pode levar alguns instantes na primeira vez.
@@ -143,7 +150,7 @@ Os instaladores ficam na pasta `release/` após o build:
 
 - **Configurações → Aplicativos → Aplicativos instalados → Merlin Driver → Desinstalar** (ou pelo atalho do desinstalador), ou
 - Painel de Controle → Programas e Recursos, ou
-- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.3.msi`.
+- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.4.msi`.
 
 A desinstalação **não apaga** os dados locais do app (`%APPDATA%\Merlin Driver`: sessão, índice, preferências) nem o canal no Telegram. Para remover tudo, apague `%APPDATA%\Merlin Driver` depois de desinstalar. Os placeholders que já estiverem na sua pasta escolhida continuam lá: placeholders ainda na nuvem não abrem sem o app (e arquivos já baixados viram arquivos normais).
 
@@ -287,13 +294,13 @@ Com a autoatualização **desligada**, nada é baixado sozinho: aparece o aviso 
 
 **Para publicar uma atualização (dono do canal):**
 
-1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.3.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
+1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.4.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
 2. No app logado (com a pasta já configurada e o canal ativo), abra **Atualizações → Escolher instalador…** e selecione o arquivo. Confira a versão/tipo mostrados e confirme em **Publicar atualização**.
 3. O app envia o instalador para o canal **Merlin Driver Índice** (área reservada `.updates/windows/<versão>/`, fora da lista de arquivos), publica o manifesto JSON no mesmo canal de índice e **remove os instaladores e registros de versões anteriores** publicados pelo app. O canal principal continua só com os seus arquivos. O progresso aparece no painel e no banner de envio.
 4. Os outros computadores com esta conta passam a ver o aviso na próxima sincronização. Se você publicar o `.exe` e depois o `.msi` da mesma versão, os dois ficam no manifesto e cada computador escolhe o formato compatível com a instalação dele (NSIS ou MSI; na dúvida, NSIS).
 5. A publicação exige login da conta dona do canal; o botão não funciona no modo de desenvolvimento (`MERLIN_DEV_MOCK`).
 
-A pasta `release/atualizacao-1.3.3/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
+A pasta `release/atualizacao-1.3.4/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
 
 > **Limite importante:** a atualização funciona entre computadores que usam **a mesma conta do Telegram** (os mesmos canais privados principal e de índice). Não há canal público/compartilhado de atualizações: contas diferentes têm canais diferentes e cada uma publica a própria atualização. Para instalar em outra conta, distribua o instalador de `release/` manualmente.
 
@@ -420,7 +427,7 @@ Arquivos de uma parte só não precisam de registro `k:"m"`: são indexados dire
 Manifesto de atualização (`k:"u"`, no canal de índice, ≤ 1024 caracteres):
 
 ```json
-{"v":1,"k":"u","app":"windows","ver":"1.3.3","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.3.exe","size":113000000,"sha256":"<sha256>"}]}
+{"v":1,"k":"u","app":"windows","ver":"1.3.4","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.4.exe","size":113000000,"sha256":"<sha256>"}]}
 ```
 
 - `k:"u"` identifica o manifesto; `ver` é a versão publicada; `files` lista os instaladores disponíveis no mesmo manifesto (`nsis` e/ou `msi`), cada um com `fid` (id do registro/arquivo no índice), nome padrão, tamanho e SHA-256.
@@ -517,18 +524,29 @@ npm run dist:linux # AppImage + .deb em release/
 # ou só AppImage: npm run dist:linux:appimage
 ```
 
-### Build automático no GitHub
+> **Limpeza automática da `release/`:** todos os comandos `dist*` começam rodando `scripts/clean-release.mjs`, que apaga da pasta `release/` apenas os instaladores e blockmaps de **versões anteriores** (`MerlinDriver-Setup-<versão>.exe/.msi`, `MerlinDriver-<versão>.AppImage/.deb` e os `.blockmap` correspondentes). Arquivos da versão atual, outros arquivos seus e subpastas (`win-unpacked/`, `linux-unpacked/`, `atualizacao-<versão>/`) não são apagados.
 
-O workflow `.github/workflows/build-linux.yml` gera o AppImage e o `.deb` em um runner Linux do GitHub Actions. Ele roda automaticamente quando uma release é publicada e anexa `MerlinDriver-<versão>.AppImage` e `MerlinDriver-<versão>.deb` a essa release.
+### Lançar versão nova em 1 clique (GitHub Actions)
 
-Antes do primeiro uso, crie os dois secrets do repositório em **Settings > Secrets and variables > Actions > New repository secret**:
+Não é mais preciso digitar comandos nem subir instalador manualmente. O workflow `.github/workflows/release.yml` (**Lançar versão (Windows + Linux)**) faz tudo nos servidores do GitHub:
+
+1. **Testes** (`test:providers`, `test:webpanel`, `test:update`, `test:linux`, `test:regressions`) — se algum falhar, nenhum instalador é gerado.
+2. **Build Windows** (`.exe` NSIS + `.msi`, incluindo o helper nativo `MerlinCf.exe`) e **build Linux** (AppImage + `.deb`) em paralelo, com as credenciais vindas dos secrets do repositório.
+3. **Publicação:** cria a release `v<versão do package.json>` com as notas geradas das **Novidades** do topo deste README (com o banner) e anexa os 4 instaladores.
+
+**Para lançar:** abra **Actions > Lançar versão (Windows + Linux) > Run workflow** e confirme sem preencher nada. Opções, se quiser: informar uma `tag` específica, desmarcar **publicar** para só gerar os instaladores como artefato da execução, ou marcar **rascunho** para a release nascer como draft. Para relançar uma versão antiga, selecione a tag dela no seletor de branch/tag do **Run workflow** e informe a mesma tag.
+
+O jeito antigo continua funcionando: publicar uma release manualmente pela página **Releases** dispara o mesmo fluxo, e os 4 instaladores são anexados a ela automaticamente.
+
+**Secrets do repositório** (uma vez só, em **Settings > Secrets and variables > Actions > New repository secret**):
 
 - `MERLIN_API_ID`: número do `api_id` obtido em https://my.telegram.org.
 - `MERLIN_API_HASH`: `api_hash` correspondente, com 32 caracteres hexadecimais.
+- `MERLIN_GOOGLE_CLIENT_ID` e `MERLIN_GOOGLE_CLIENT_SECRET`: credenciais do Google Drive (seção 4.1); sem elas, o build sai sem o botão de conectar o Drive.
 
-Durante o build, o workflow cria um `config.local.json` temporário a partir desses secrets. Os valores nunca devem ser colocados no código, no README ou em um `config.local.json` versionado; se algum secret estiver ausente, o workflow para com uma mensagem indicando o que criar.
+Durante o build, o workflow cria um `config.local.json` temporário a partir desses secrets (`scripts/ci-config.mjs`), sem imprimir os valores. Eles nunca devem ir para o código, para o README ou para um `config.local.json` versionado; se algum secret obrigatório estiver ausente, o workflow para com uma mensagem indicando o que criar.
 
-Para disparar manualmente, abra **Actions > Build Linux (AppImage e .deb) > Run workflow**. Informe a tag de uma release já existente para anexar os dois arquivos a ela; deixando a tag vazia, o build apenas gera os arquivos e os disponibiliza como artefato da execução.
+Os comandos locais (`npm install`, `npm run dist`, `npm run dist:linux`) viram **opcionais**: servem para desenvolver e testar na sua máquina, mas lançar versão é só o clique acima.
 
 O logo sai de `merlin-driver-logo-pack.zip` (na raiz do projeto): `scripts/apply-logo.mjs` limpa `brand/`, extrai os 15 arquivos do pacote (ícones PNG/SVG/ICO, wordmarks claro/escuro e preview), valida a entrada 256×256 do `.ico` e copia `merlin-driver.ico` → `build/icon.ico` e `merlin-driver-icon-512.png` → `build/icon.png`. O build copia `brand/merlin-driver-icon-256.png` → `dist/renderer/logo-mark.png` (ícone da janela e do painel de atualizações) e `brand/merlin-driver-logo-dark.png` → `dist/renderer/logo-wordmark.png` (marca da tela de login). O `prepare-resources` também aplica o logo automaticamente se ele estiver ausente.
 
@@ -612,7 +630,7 @@ merlin-drive/
 | Não aparece aviso de atualização mesmo após publicar | Sincronize (**Sincronizar** ou **Verificar atualizações**). O instalador só aparece como atualização se a versão do nome (`MerlinDriver-Setup-<versão>`) for **maior** que a instalada e o manifesto tiver sido publicado no mesmo canal. |
 | "O instalador da atualização ainda não está no índice local. Use Sincronizar (ou Reconstruir índice)…" | O manifesto chegou ao índice, mas as mensagens do instalador ainda não foram lidas (histórico parcial). Rode **Sincronizar** ou **Reconstruir índice** e tente de novo. |
 | "O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado." | O download corrompeu ou o manifesto não corresponde ao arquivo do canal. O instalador baixado foi apagado; use **Tentar de novo**/**Reconstruir índice** ou republique o instalador. |
-| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.3.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
+| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.4.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
 | Não consigo publicar atualização | A publicação exige login na conta dona do canal, pasta configurada e não funciona em `MERLIN_DEV_MOCK`. Verifique a mensagem no painel (ex.: limite de legenda, permissão no canal). |
 | App não reabre depois de instalar atualização | Se o instalador foi para outra pasta ou o processo não pôde ser reiniciado, abra o Merlin Driver pelo atalho; a versão nova já está instalada. O instalador baixado em `%APPDATA%\Merlin Driver\updates\` é apagado pelo launcher. |
 

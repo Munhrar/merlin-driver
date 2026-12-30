@@ -14,7 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { cleanRelease, isOldInstallerArtifact, selectOldArtifacts } from './clean-release.mjs';
-import { buildReleaseNotes, extractNovidades } from './release-notes.mjs';
+import { buildReleaseNotes, extractNovidades, summarizeBullet } from './release-notes.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..');
@@ -150,6 +150,13 @@ console.log('\n== Limpeza da release/ (instaladores antigos)');
   check('notas: extrai novidades da versao', nov.includes('Item novo um.') && nov.includes('Item novo dois.'));
   check('notas: nao mistura versao anterior', !nov.includes('Item antigo.'));
   check('notas: versao ausente devolve vazio', extractNovidades(readme, '9.9.9') === '');
+  const longo = '- **Correção importante:** a v1.3.3 podia abrir com a **janela totalmente escura/vazia** (só o fundo, sem conteúdo). A causa era interna e o detalhe técnico longo não cabe na prévia da release, então some daqui. Veja [o guia](docs/provedores.md).';
+  const resumo = summarizeBullet(longo);
+  check('notas: bullet resume na primeira frase', resumo.includes('janela totalmente escura/vazia') && !resumo.includes('causa era interna'));
+  check('notas: bullet curto e sem link', resumo.length <= 155 && !resumo.includes('docs/provedores.md'));
+  const semFrase = summarizeBullet(`- **Item** ${'palavra '.repeat(40)}fim.`);
+  check('notas: bullet sem frase trunca com reticencias e fecha negrito',
+    semFrase.endsWith('…') && semFrase.length <= 155 && (semFrase.match(/\*\*/g) || []).length % 2 === 0);
   const notes = buildReleaseNotes(readme, '1.3.4');
   check('notas: banner, titulo e 4 downloads',
     notes.includes('banner.png') &&

@@ -19,8 +19,42 @@ export function extractNovidades(readme, version) {
   return body.join('\n').trim();
 }
 
+const MAX_BULLET = 150;
+
+/** Resume um bullet das novidades: primeira frase, no maximo ~150 caracteres. */
+export function summarizeBullet(line) {
+  let text = String(line || '').replace(/^\s*-\s+/, '').trim();
+  // Links viram so o texto; a previa da release nao precisa das URLs.
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // Parenteticos longos sao detalhe tecnico: fora do resumo.
+  text = text.replace(/\s*\([^)]{25,}\)/g, '');
+  // Segunda oracao apos ponto e virgula tambem e detalhe.
+  text = text.split(/;\s+/)[0].replace(/\.?$/, '.');
+  // Primeira frase: ponto final seguido de espaco + maiuscula (ignora v1.3.3 etc.).
+  const m = text.match(/^(.+?\.)\s+(?=[A-ZÀ-Ú])/s);
+  if (m) text = m[1];
+  if (text.length > MAX_BULLET) {
+    text = text.slice(0, MAX_BULLET - 1);
+    const cut = text.lastIndexOf(' ');
+    if (cut > 60) text = text.slice(0, cut);
+    text = text.replace(/[\s,;:—-]+$/, '') + '…';
+  }
+  // Fecha negrito aberto pelo corte.
+  if ((text.match(/\*\*/g) || []).length % 2 === 1) text += '**';
+  return `- ${text}`;
+}
+
+/** Novidades resumidas para a previa da release: um bullet curto por item. */
+export function summarizeNovidades(novidades) {
+  return String(novidades || '')
+    .split(/\r?\n/)
+    .filter((l) => /^\s*-\s+/.test(l))
+    .map(summarizeBullet)
+    .join('\n');
+}
+
 export function buildReleaseNotes(readme, version) {
-  const novidades = extractNovidades(readme, version);
+  const novidades = summarizeNovidades(extractNovidades(readme, version));
   const parts = [
     '![Merlin Driver](https://raw.githubusercontent.com/Munhrar/merlin-driver/main/banner.png)',
     '',

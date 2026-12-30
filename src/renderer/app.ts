@@ -369,7 +369,12 @@ function installerKindLabel(kind: string | null | undefined): string {
 }
 const isLinux = (): boolean => S?.platform === 'linux';
 
+function hideBoot(): void {
+  document.querySelector('#boot-view')?.classList.add('hidden');
+}
+
 function renderLogin(force = false): void {
+  hideBoot();
   const view = $('#login-view');
   view.classList.remove('hidden');
   $('#main-view').classList.add('hidden');
@@ -883,8 +888,9 @@ function updateBanner(u: UpdateView): string {
 
 function providersCard(st: UiState): string {
   const cats = ['Fotos', 'Vídeos', 'Músicas', 'Documentos', 'Aplicativos', 'Compactados', 'Outros'];
-  const connected = st.providers.filter((p) => p.connected);
-  const cards = st.providers.map((p) => {
+  const providers = Array.isArray(st.providers) ? st.providers : [];
+  const connected = providers.filter((p) => p.connected);
+  const cards = providers.map((p) => {
     const quota = p.usedBytes !== null
       ? `${fmtBytes(p.usedBytes)}${p.totalBytes ? ` de ${fmtBytes(p.totalBytes)}` : ''} usados`
       : p.id === 'telegram' ? 'Espaço do canal privado' : 'Espaço aparece após sincronizar';
@@ -906,8 +912,8 @@ function providersCard(st: UiState): string {
     </div>`;
   }).join('');
   const catRows = cats.map((cat) => {
-    const cur = st.categoryProviders[cat] || '';
-    const opts = [`<option value="" ${!cur ? 'selected' : ''}>Padrão (${esc(st.providers.find((p) => p.id === st.defaultProvider)?.label || 'Telegram')})</option>`]
+    const cur = (st.categoryProviders || {})[cat] || '';
+    const opts = [`<option value="" ${!cur ? 'selected' : ''}>Padrão (${esc(providers.find((p) => p.id === st.defaultProvider)?.label || 'Telegram')})</option>`]
       .concat(connected.map((p) => `<option value="${esc(p.id)}" ${cur === p.id ? 'selected' : ''}>${esc(p.label)}</option>`)).join('');
     return `<label class="provider-cat"><span>${esc(cat)}</span><select data-action="provider-category" data-category="${esc(cat)}">${opts}</select></label>`;
   }).join('');
@@ -922,6 +928,7 @@ function providersCard(st: UiState): string {
 }
 
 function renderMain(st: UiState, force = false): void {
+  hideBoot();
   const loginView = $('#login-view');
   const mainView = $('#main-view');
   if (loginView.classList.contains('hidden') === false) {
@@ -1952,11 +1959,54 @@ function wireEvents(): void {
   });
 }
 
+// Estado vindo de versao antiga/incompleto nao pode quebrar a tela:
+// completa os campos novos (provedores etc.) com padroes seguros.
+function normalizeState(raw: any): UiState {
+  const st = (raw && typeof raw === 'object' ? raw : {}) as UiState;
+  if (!Array.isArray(st.providers)) st.providers = [];
+  if (!st.categoryProviders || typeof st.categoryProviders !== 'object') st.categoryProviders = {};
+  if (typeof st.defaultProvider !== 'string' || !st.defaultProvider) st.defaultProvider = 'telegram';
+  if (!Array.isArray(st.files)) st.files = [];
+  if (!Array.isArray(st.folders)) st.folders = [];
+  if (!st.stats || typeof st.stats !== 'object') {
+    st.stats = { files: 0, totalBytes: 0, localBytes: 0, pinned: 0, downloading: 0, selectedBytes: 0 };
+  }
+  if (!st.auth || typeof st.auth !== 'object') {
+    st.auth = {
+      qrUrl: null, qrDataUrl: null, qrExpires: 0, qrActive: false, waitingPassword: false,
+      passwordHint: '', passwordScope: '', waitingCode: false, codeViaApp: false, phone: '',
+    };
+  }
+  return st;
+}
+
+function renderBootError(e: unknown): void {
+  const boot = document.querySelector('#boot-view');
+  if (!boot) return;
+  // Se alguma tela ja esta visivel, nao cobre o app: so registra.
+  const loginVisible = !document.querySelector('#login-view')?.classList.contains('hidden');
+  const mainVisible = !document.querySelector('#main-view')?.classList.contains('hidden');
+  if (loginVisible || mainVisible) return;
+  boot.classList.remove('hidden');
+  boot.innerHTML = `
+    <img class="boot-logo" src="logo-mark.png" alt="" draggable="false" />
+    <div class="boot-title">Merlin Driver</div>
+    <div class="boot-sub">Não foi possível carregar a tela inicial.<br/>${esc(cleanErr(e))}</div>
+    <button class="btn btn-primary" id="boot-retry">Tentar de novo</button>`;
+  boot.querySelector('#boot-retry')?.addEventListener('click', () => {
+    boot.innerHTML = `
+      <img class="boot-logo" src="logo-mark.png" alt="" draggable="false" />
+      <div class="boot-title">Merlin Driver</div>
+      <div class="boot-sub">Carregando…</div>`;
+    void refresh(true);
+  });
+}
+
 async function refresh(force = false): Promise<void> {
   if (refreshing) return;
   refreshing = true;
   try {
-    const st: UiState = await invoke('state:get');
+    const st: UiState = normalizeState(await invoke('state:get'));
     S = st;
     if (st.loggedIn || st.providers?.some((p) => p.connected)) {
       if (st.upload) lastUpload = st.upload;
@@ -1973,6 +2023,8 @@ async function refresh(force = false): Promise<void> {
     }
   } catch (e) {
     console.error('refresh falhou', e);
+    // Nunca deixar a janela escura/vazia: mostra o erro com opcao de tentar de novo.
+    renderBootError(e);
   } finally {
     refreshing = false;
   }

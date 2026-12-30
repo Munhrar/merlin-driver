@@ -2,7 +2,11 @@
 
 Seu Telegram como armazenamento em nuvem, com **placeholders nativos do Windows** (Cloud Files API / CfAPI): os arquivos aparecem no Explorer e ocupam **quase nada** no disco até serem abertos. O conteúdo vive em um **canal privado do Telegram** da sua própria conta; o Merlin Driver mantém apenas um índice local com metadados.
 
-**Novidades da v1.3.0**
+**Novidades da v1.3.1**
+
+- **Autoatualização silenciosa:** ligada por padrão (liga/desliga no painel **Atualizações**). O app verifica ao sincronizar e a cada 30 minutos, baixa a nova versão em segundo plano pelo próprio canal, confere tamanho e SHA-256 e instala em silêncio **removendo a versão antiga** (upgrade NSIS/MSI), limpando o instalador temporário e reabrindo sozinho. Se houver transferência ativa, a instalação espera ela terminar. Antes de fechar, avisa na janela e na bandeja com contagem regressiva de 30 segundos e opção de **adiar 1 hora**; sem resposta, fecha graciosamente sozinho (e, se travar, encerra somente os processos do próprio Merlin). **O login salvo é mantido:** a sessão (`session.bin` cifrado com DPAPI), `settings.json`, `index.db` e a pasta de placeholders nunca são tocados pela atualização nem pela remoção da versão velha. Se a instalação falhar, a versão atual continua funcionando e a nova tentativa automática da mesma versão espera 24 horas (dá para tentar manualmente no painel).
+
+**Inclui a v1.3.0:**
 
 - **Painel web local:** servidor HTTP embutido no app (somente `127.0.0.1` por padrão, porta configurável, protegido por token mostrado na tela; acesso pela rede local é opcional e continua exigindo o token). No navegador dá para listar e buscar arquivos, baixar, assistir a vídeos, ouvir músicas e ver fotos com streaming por faixa (HTTP Range), além de renomear, mover para a lixeira, restaurar e excluir. Liga/desliga no cartão **Painel web local** da tela principal. O conceito de painel no navegador foi inspirado no [NebulaFTP](https://github.com/samucamg/NebulaFTP), de samucamg (licença MIT) — código original do Merlin, créditos em [NOTICE.md](NOTICE.md), no rodapé do app e do painel.
 - **Renomear, lixeira e excluir:** cada arquivo ganhou **Renomear** e **Lixeira** no app e no painel web. A lixeira é uma pasta `Lixeira` com **Restaurar** e **Excluir de vez** (com confirmação; apaga as mensagens do arquivo no Telegram). Renomear/lixeira/restaurar são operações lógicas persistidas no canal de índice (registro `k:"r"`), então valem em outros computadores da mesma conta e sobrevivem à reconstrução do índice; o documento no Telegram não é reenviado. A exclusão definitiva deixa uma lápide `k:"d"` para o arquivo não ressuscitar.
@@ -49,13 +53,13 @@ Seu Telegram como armazenamento em nuvem, com **placeholders nativos do Windows*
 - **Organização automática:** arquivos importados e arquivos enviados pelo Telegram vão para a pasta da sua categoria (veja a seção 3.4).
 - **Unidade virtual no Explorer:** primeira letra livre do Windows (de `D:` a `Z:`), salva nas configurações e reusada enquanto estiver livre, com rótulo e ícone do Merlin Driver, apontando para a pasta local; persistente entre reinícios do Windows.
 - **Importar arquivos e pastas:** envia para o canal do Telegram (arquivos acima de ~1,9 GB são divididos em partes numeradas e remontados na leitura).
-- **Atualizações pelo Telegram:** verificação automática ao sincronizar e manual no botão **Atualizações**; download e instalação com um clique; publicação pelo dono do canal.
+- **Autoatualização silenciosa pelo Telegram:** verificação ao sincronizar e a cada 30 minutos, download em segundo plano, SHA-256, aviso de fechamento com contagem/adiar, instalação silenciosa removendo a versão antiga e reabertura automática — mantendo login salvo, configurações, índice e arquivos. Liga/desliga no painel **Atualizações**; instalação manual e publicação pelo dono do canal continuam disponíveis.
 - **Painel web local:** acesso pelo navegador (neste PC ou, se você liberar, na rede local com token) para listar, buscar, baixar, assistir/ouvir/ver com streaming e organizar — inspirado no conceito do NebulaFTP (samucamg, MIT), com código original.
 - **Renomear, lixeira e excluir:** pelo app ou pelo painel web, com confirmação e propagação para os outros computadores da conta pelo canal de índice.
 - **Login oficial:** apenas QR Code ou código enviado pelo Telegram. O app nunca pede nem armazena a senha da conta (a senha 2FA é usada só na memória quando existe). A sessão é guardada cifrada pelo cofre do Windows (DPAPI).
 - **Pasta em qualquer volume NTFS local:** o app pergunta onde criar a pasta (ex.: `C:\`, `F:\`, `G:\`).
 
-> **Escopo da v1.3.0:** espelho do canal principal (incluindo mídia enviada pelo Telegram oficial) + importação explícita + envio automático de arquivos novos criados no Explorer + unidade virtual na primeira letra livre + atualização pelo próprio canal + painel web local com streaming + renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação ao Telegram; não há SFTP, múltiplos usuários/contas nem versão Android nesta entrega (veja [Limitações](#limitações-da-v13)).
+> **Escopo da v1.3.1:** espelho do canal principal (incluindo mídia enviada pelo Telegram oficial) + importação explícita + envio automático de arquivos novos criados no Explorer + unidade virtual na primeira letra livre + autoatualização silenciosa pelo próprio canal (removendo a versão antiga e mantendo o login salvo) + painel web local com streaming + renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação ao Telegram; não há SFTP, múltiplos usuários/contas nem versão Android nesta entrega (veja [Limitações](#limitações-da-v13)).
 
 ---
 
@@ -74,12 +78,12 @@ Os instaladores ficam na pasta `release/` após o build:
 
 | Arquivo | Formato |
 |---|---|
-| `release/MerlinDriver-Setup-1.3.0.exe` | Instalador NSIS (recomendado) |
-| `release/MerlinDriver-Setup-1.3.0.msi` | Pacote MSI |
+| `release/MerlinDriver-Setup-1.3.1.exe` | Instalador NSIS (recomendado) |
+| `release/MerlinDriver-Setup-1.3.1.msi` | Pacote MSI |
 
 ### 2.1 Pelo `.exe` (NSIS)
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.0.exe`.
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.1.exe`.
 2. **Aviso do SmartScreen:** o instalador não é assinado digitalmente. O Windows pode mostrar "O Windows protegeu o computador". Clique em **Mais informações → Executar assim mesmo**.
 3. Escolha a pasta de instalação (por padrão, algo como `C:\Users\<você>\AppData\Local\Programs\Merlin Driver`) e siga o assistente.
 4. O instalador cria atalhos na **Área de Trabalho** e no **Menu Iniciar** com o nome **Merlin Driver**. A instalação é por usuário (não exige administrador; o Windows pode pedir elevação apenas para registrar o atalho/desinstalador).
@@ -87,16 +91,16 @@ Os instaladores ficam na pasta `release/` após o build:
 
 ### 2.2 Pelo `.msi`
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.0.msi` ou rode:
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.1.msi` ou rode:
    ```powershell
-   msiexec /i "MerlinDriver-Setup-1.3.0.msi"
+   msiexec /i "MerlinDriver-Setup-1.3.1.msi"
    ```
 2. Idem SmartScreen: o MSI também não é assinado.
 3. Siga o assistente. Instalação por usuário, com atalho na Área de Trabalho.
 
 ### 2.3 Quem já usava o "Merlin Drive" 1.0.0 ou o Merlin Driver 1.1.0
 
-- Feche o app antigo e instale o **Merlin Driver 1.3.0** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
+- Feche o app antigo e instale o **Merlin Driver 1.3.1** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
 - Na primeira execução, o Merlin Driver copia `settings.json`, `session.bin` e `index.db` de `%APPDATA%\Merlin Drive` para `%APPDATA%\Merlin Driver` (se a pasta nova ainda não tiver dados). Sua pasta local, login, arquivos fixados e pastas desmarcadas são mantidos.
 - O canal antigo da sua conta chamado **Merlin Drive** continua sendo usado e é renomeado para **Merlin Driver** (melhor esforço). Se já existir um canal próprio chamado **Merlin Driver**, ele tem preferência.
 - **Migração do layout antigo (1.0/1.1):** na primeira sincronização, o app remove as mensagens JSON de cabeçalho/parte do canal principal, limpa as legendas técnicas dos documentos, relê os arquivos do canal e recria os placeholders já nas pastas de categoria. Ex.: os arquivos de `CUMBIA` viram `Músicas/<nome>.mp3` e a pasta antiga `CUMBIA` é removida da pasta local. Pode levar alguns instantes na primeira vez.
@@ -107,7 +111,7 @@ Os instaladores ficam na pasta `release/` após o build:
 
 - **Configurações → Aplicativos → Aplicativos instalados → Merlin Driver → Desinstalar** (ou pelo atalho do desinstalador), ou
 - Painel de Controle → Programas e Recursos, ou
-- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.0.msi`.
+- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.1.msi`.
 
 A desinstalação **não apaga** os dados locais do app (`%APPDATA%\Merlin Driver`: sessão, índice, preferências) nem o canal no Telegram. Para remover tudo, apague `%APPDATA%\Merlin Driver` depois de desinstalar. Os placeholders que já estiverem na sua pasta escolhida continuam lá: placeholders ainda na nuvem não abrem sem o app (e arquivos já baixados viram arquivos normais).
 
@@ -238,24 +242,26 @@ O Merlin Driver verifica atualizações usando os **seus próprios canais** (pri
 
 **Para quem recebe a atualização (qualquer computador com esta conta):**
 
-1. Ao sincronizar (na abertura do app ou no botão **Sincronizar**), o app lê os metadados do canal. Se houver um manifesto de atualização com uma versão **mais nova** que a instalada, aparece um aviso no topo da tela e um ponto no botão **Atualizações**.
-2. A verificação **só lê metadados**: enquanto você não clicar em instalar, nenhum byte do instalador é baixado.
-3. Clique em **Instalar atualização** (no aviso) ou abra **Atualizações → Baixar e instalar** e confirme.
-4. O app baixa o instalador do canal para `%APPDATA%\Merlin Driver\updates\`, mostra o progresso e calcula o SHA-256. Se o tamanho ou o hash não bater com o manifesto, o arquivo é apagado, nada é instalado e o erro aparece na tela.
-5. Conferido o hash, o Merlin Driver fecha, executa o instalador em modo silencioso (NSIS `/S` ou MSI `/qn /norestart`), apaga o instalador baixado e reabre já na versão nova. Seus arquivos, conta, pasta e configurações são mantidos.
-6. Se algo falhar (sem internet, instalador ausente no índice, hash diferente), o app não fecha nem instala nada; use **Tentar de novo** ou **Sincronizar/Reconstruir índice** e tente novamente.
+Com a **autoatualização silenciosa ligada** (padrão; chave no painel **Atualizações**), você não precisa fazer nada:
 
-No painel **Atualizações** (botão na barra superior) também há **Verificar atualizações** para forçar a leitura do canal a qualquer momento. Quando você já está na versão mais recente, o painel mostra "Em dia"; quando não há nenhum manifesto publicado, mostra "Sem atualizações publicadas".
+1. O app verifica atualizações ao sincronizar (abertura, botão **Sincronizar**, polling) e também a cada **30 minutos**. Achando uma versão mais nova no manifesto do canal, ele **baixa o instalador em segundo plano** para `%APPDATA%\Merlin Driver\updates\` e confere **tamanho e SHA-256**. Se não conferir, o arquivo é apagado, nada é instalado e a versão atual segue funcionando.
+2. Se houver **transferência ativa** (envio/importação, download pelo Explorer ou “manter neste dispositivo”), a instalação **espera terminar** — nada é interrompido no meio.
+3. Na hora de instalar, o app **avisa** na janela e na bandeja/notificação: contagem regressiva de **30 segundos**, com **Fechar e instalar agora** ou **Adiar 1 hora**. Sem resposta, ele **fecha sozinho de forma graciosa** (núcleo, helper `MerlinCf.exe` e processo principal); se algum processo do Merlin travar, só os processos do próprio Merlin são encerrados — nenhum outro programa é tocado.
+4. O instalador roda em silêncio (NSIS `/S` ou MSI `/qn /norestart`) como **upgrade**: a nova versão substitui e **remove a antiga**, sem pasta/atalhos duplicados. Se NSIS e MSI estiverem instalados ao mesmo tempo em pastas diferentes, a duplicada do outro formato é removida depois que a nova instala com sucesso (se estiverem na mesma pasta, nada é removido por segurança). O instalador temporário é apagado e o app **reabre sozinho** (em segundo plano, se estava na bandeja).
+5. **Login salvo mantido:** a atualização e a remoção da versão velha **nunca apagam** `%APPDATA%\Merlin Driver` — `session.bin` (sessão do Telegram cifrada com DPAPI), `settings.json` e `index.db` ficam intactos, assim como a pasta de placeholders. Você reabre já logado, sem QR/código de novo. O desinstalador também está configurado para não apagar os dados do usuário (`deleteAppDataOnUninstall: false`).
+6. Se a instalação falhar, o app reabre na **versão atual**, mostra o erro e só tenta de novo sozinho depois de **24 horas** (para não entrar em loop); pelo painel **Atualizações** dá para tentar manualmente antes disso.
+
+Com a autoatualização **desligada**, nada é baixado sozinho: aparece o aviso de nova versão e você instala pelo botão **Instalar atualização** ou em **Atualizações → Baixar e instalar**. No painel também há **Verificar atualizações** para forçar a leitura do canal. Quando você já está na versão mais recente, o painel mostra "Em dia"; quando não há nenhum manifesto publicado, mostra "Sem atualizações publicadas".
 
 **Para publicar uma atualização (dono do canal):**
 
-1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.0.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
+1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.1.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
 2. No app logado (com a pasta já configurada e o canal ativo), abra **Atualizações → Escolher instalador…** e selecione o arquivo. Confira a versão/tipo mostrados e confirme em **Publicar atualização**.
 3. O app envia o instalador para o canal **Merlin Driver Índice** (área reservada `.updates/windows/<versão>/`, fora da lista de arquivos), publica o manifesto JSON no mesmo canal de índice e **remove os instaladores e registros de versões anteriores** publicados pelo app. O canal principal continua só com os seus arquivos. O progresso aparece no painel e no banner de envio.
 4. Os outros computadores com esta conta passam a ver o aviso na próxima sincronização. Se você publicar o `.exe` e depois o `.msi` da mesma versão, os dois ficam no manifesto e cada computador escolhe o formato compatível com a instalação dele (NSIS ou MSI; na dúvida, NSIS).
 5. A publicação exige login da conta dona do canal; o botão não funciona no modo de desenvolvimento (`MERLIN_DEV_MOCK`).
 
-A pasta `release/atualizacao-1.3.0/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
+A pasta `release/atualizacao-1.3.1/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
 
 > **Limite importante:** a atualização funciona entre computadores que usam **a mesma conta do Telegram** (os mesmos canais privados principal e de índice). Não há canal público/compartilhado de atualizações: contas diferentes têm canais diferentes e cada uma publica a própria atualização. Para instalar em outra conta, distribua o instalador de `release/` manualmente.
 
@@ -311,7 +317,7 @@ Segurança: `api_hash` identifica o aplicativo, não dá acesso à conta (o logi
 | **Canal privado "Merlin Driver"** | Armazenamento principal: **somente arquivos** (documentos/fotos com nome original, sem legenda JSON). Arquivos multiparte ficam aqui como partes numeradas. |
 | **Canal privado "Merlin Driver Índice"** | Metadados técnicos da mesma conta: registros `k:"m"` de arquivos multiparte/atualizações e manifesto `k:"u"`. Fora da lista de arquivos e do Explorer. |
 | **`%APPDATA%\Merlin Driver\index.db`** | Cache local de metadados (SQLite): arquivos, partes (documento/foto, canal de origem), localização no Telegram, cursores de histórico principal/índice, último manifesto de atualização. Reconstruível. |
-| **`%APPDATA%\Merlin Driver\settings.json`** | Pasta raiz, referência do canal principal e do canal de índice, pastas desmarcadas, arquivos fixados, letra da unidade virtual e configuração do painel web (ligado/porta/rede local/token). |
+| **`%APPDATA%\Merlin Driver\settings.json`** | Pasta raiz, referência do canal principal e do canal de índice, pastas desmarcadas, arquivos fixados, letra da unidade virtual, configuração do painel web (ligado/porta/rede local/token) e autoatualização silenciosa (ligada por padrão). |
 | **Painel web local** (`src/main/webpanel.ts`) | Servidor HTTP embutido (sem dependências), `127.0.0.1` por padrão e token obrigatório; lista/busca, download e streaming com Range, renomear/lixeira/restaurar/excluir reusando o mesmo núcleo do app. |
 | **Unidade virtual (primeira letra livre)** | Mapeamento `subst` criado pelo app; nome exibido em “Este Computador” via `HKCU\...\Explorer\MountPoints2\<letra>\_LabelFromReg` = `Merlin Driver`; ícone/rótulo legado em `HKCU\...\Explorer\DriveIcons\<letra>`; persistência em `HKCU\...\Run\MerlinDriverDrive` (gerenciada por `src/main/drive.ts`). |
 | **`%APPDATA%\Merlin Driver\session.bin`** | Sessão do Telegram cifrada pelo DPAPI (`safeStorage`). |
@@ -349,7 +355,7 @@ Arquivos de uma parte só não precisam de registro `k:"m"`: são indexados dire
 Manifesto de atualização (`k:"u"`, no canal de índice, ≤ 1024 caracteres):
 
 ```json
-{"v":1,"k":"u","app":"windows","ver":"1.3.0","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.0.exe","size":113000000,"sha256":"<sha256>"}]}
+{"v":1,"k":"u","app":"windows","ver":"1.3.1","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.1.exe","size":113000000,"sha256":"<sha256>"}]}
 ```
 
 - `k:"u"` identifica o manifesto; `ver` é a versão publicada; `files` lista os instaladores disponíveis no mesmo manifesto (`nsis` e/ou `msi`), cada um com `fid` (id do registro/arquivo no índice), nome padrão, tamanho e SHA-256.
@@ -377,10 +383,11 @@ O helper **não** é desregistrado ao sair normalmente: a raiz continua registra
 ### 5.5 Atualização: do canal ao instalador
 
 1. **Publicação (dono):** `core.publishUpdate()` valida o nome `MerlinDriver-Setup-<versão>.(exe|msi)`, cria/usa o canal **Merlin Driver Índice**, envia o instalador para `.updates/windows/<versão>/<nome>` pelo mesmo motor de upload (partes + registro `k:"m"` com `ch:"idx"`), envia o manifesto `k:"u"` pelo `sendText` no canal de índice, grava o manifesto no `meta` do SQLite e apaga do canal de índice instaladores internos, registros e manifesto antigos que não fazem parte do manifesto atual — inclusive de versões antigas. Se o manifesto não puder ser enviado, as mensagens do instalador recém-enviado são apagadas.
-2. **Verificação:** na sincronização, `readIndexChanges()` lê o canal de índice e interpreta o manifesto, gravando `updateManifest` no `meta`; `applyFileRecords()` resolve as partes do instalador (documentos do canal de índice). `buildUpdateView()` compara `ver` com a versão instalada (`compareVersions`), escolhe o instalador compatível (detecta se o app instalado é MSI ou NSIS pelo registro de desinstalação; fallback NSIS) e expõe o estado à UI. **Nenhum byte do instalador é baixado nessa etapa.**
-3. **Download:** `installUpdate()` só roda quando o usuário confirma; baixa o arquivo do Telegram em blocos para `%APPDATA%\Merlin Driver\updates\`, calculando SHA-256 e tamanho em paralelo, e compara com `size`/`sha256` do manifesto. Divergência → apaga o arquivo, nada é instalado.
-4. **Instalação:** no app instalado, `main.ts` inicia um PowerShell oculto e destacado que espera o processo atual terminar, roda o instalador em silêncio (`/S` para NSIS; `msiexec /i "<msi>" /qn /norestart` para MSI), apaga o instalador baixado e reabre o `Merlin Driver.exe`. O app então encerra o núcleo (`shutdown()`) e sai.
-5. **Modo de desenvolvimento:** sem app instalado (`!app.isPackaged`) ou com `MERLIN_DEV_MOCK=1`, o download e o SHA-256 são exercitados com bytes sintéticos e a instalação não é executada (retorna uma mensagem simulada). Veja a seção 7.
+2. **Verificação:** na sincronização, `readIndexChanges()` lê o canal de índice e interpreta o manifesto, gravando `updateManifest` no `meta`; `applyFileRecords()` resolve as partes do instalador (documentos do canal de índice). `buildUpdateView()` compara `ver` com a versão instalada (`compareVersions`), escolhe o instalador compatível (detecta NSIS/MSI pelo registro de desinstalação, preferindo o formato da pasta do executável atual; fallback NSIS) e expõe o estado à UI. A verificação roda ao sincronizar e num timer de 30 minutos.
+3. **Download automático:** com `settings.autoUpdate` ligado (padrão), `maybeAutoUpdate()`/`decideAutoUpdate()` (em `src/main/update.ts`) decidem baixar/instalar/adiar. `downloadUpdate()` baixa do Telegram em blocos para `%APPDATA%\Merlin Driver\updates\` calculando SHA-256 e tamanho; um download anterior só é reusado se conferir de novo. Divergência → apaga o arquivo, nada é instalado, a versão atual continua. Instaladores temporários antigos em `updates/` são limpos; nenhum outro arquivo de `%APPDATA%` é tocado.
+4. **Aviso e fechamento:** pronto e sem transferência ativa (`uploading`, fetches CfAPI ou hidratação), o processo principal mostra janela + notificação/balão da bandeja com contagem de 30 s e opção de adiar 1 hora. Depois (ou ao clicar em instalar agora), encerra o núcleo graciosamente (`shutdown()`: painel web, timers, helper CfAPI, Telegram, SQLite) e sai. O launcher PowerShell oculto espera o PID e, se ele não sair, encerra somente processos cujo executável é o do app ou o `MerlinCf.exe` da mesma instalação.
+5. **Instalação e remoção da velha:** o launcher roda o instalador em silêncio (`/S` NSIS; `msiexec /i "<msi>" /qn /norestart` MSI). Como o `appId` é estável, é um upgrade: o NSIS desinstala a versão anterior e o MSI faz major upgrade removendo a anterior, sem duplicar pasta/atalhos (`runAfterFinish: false` evita abrir cópia duplicada; quem reabre é o launcher). Só com exit code de sucesso (0/3010/1641) ele remove uma eventual duplicada do outro formato (NSIS × MSI) se estiver em pasta diferente da nova e fora das áreas protegidas, recria os atalhos, apaga o instalador temporário e grava `updates/update-result.json`. Em falha, não desinstala nada, apaga o temporário, grava o erro e reabre a versão atual; a retentativa automática da mesma versão é segurada por 24 h (anti-loop). **Em nenhum caminho** o launcher apaga `%APPDATA%\Merlin Driver` (`session.bin`/`settings.json`/`index.db`) nem a pasta de placeholders — a limpeza é restrita ao instalador dentro de `updates/` e à duplicada do outro formato fora das áreas protegidas.
+6. **Modo de desenvolvimento:** sem app instalado (`!app.isPackaged`) ou com `MERLIN_DEV_MOCK=1`, o download e o SHA-256 são exercitados com bytes sintéticos e a instalação não é executada (retorna uma mensagem simulada). Veja a seção 7.
 
 ## 6. Onde ficam os dados
 
@@ -516,7 +523,7 @@ merlin-drive/
 | Não aparece aviso de atualização mesmo após publicar | Sincronize (**Sincronizar** ou **Verificar atualizações**). O instalador só aparece como atualização se a versão do nome (`MerlinDriver-Setup-<versão>`) for **maior** que a instalada e o manifesto tiver sido publicado no mesmo canal. |
 | "O instalador da atualização ainda não está no índice local. Use Sincronizar (ou Reconstruir índice)…" | O manifesto chegou ao índice, mas as mensagens do instalador ainda não foram lidas (histórico parcial). Rode **Sincronizar** ou **Reconstruir índice** e tente de novo. |
 | "O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado." | O download corrompeu ou o manifesto não corresponde ao arquivo do canal. O instalador baixado foi apagado; use **Tentar de novo**/**Reconstruir índice** ou republique o instalador. |
-| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.0.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
+| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.1.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
 | Não consigo publicar atualização | A publicação exige login na conta dona do canal, pasta configurada e não funciona em `MERLIN_DEV_MOCK`. Verifique a mensagem no painel (ex.: limite de legenda, permissão no canal). |
 | App não reabre depois de instalar atualização | Se o instalador foi para outra pasta ou o processo não pôde ser reiniciado, abra o Merlin Driver pelo atalho; a versão nova já está instalada. O instalador baixado em `%APPDATA%\Merlin Driver\updates\` é apagado pelo launcher. |
 
@@ -535,6 +542,7 @@ merlin-drive/
 - **Unidade virtual depende de `subst` e do NTFS local:** é por usuário do Windows e usa a primeira letra livre (de `D:` a `Z:`); a letra salva é reusada enquanto estiver livre e, se estiver ocupada no logon, a remontagem automática pode falhar até o app abrir e escolher outra letra livre (aí registro, logon e interface são atualizados). A pasta real continua sendo a fonte; remover a unidade manualmente no Explorer não apaga arquivos, e o app a recria ao iniciar.
 - **Atualizações só pelos canais da própria conta:** não há canal público/compartilhado de atualizações; contas diferentes publicam e recebem pelos próprios canais. A publicação de uma versão não é assinada e baixa o instalador inteiro (sem atualização diferencial).
 - **Atualização pelo app só no Windows e no app instalado:** no modo de desenvolvimento o fluxo é simulado; em outras contas ou instalações portáteis, instale o instalador de `release/` manualmente.
+- **Autoatualização e fechamento:** com a autoatualização ligada, o app fecha sozinho após o aviso de 30 segundos (dá para adiar 1 hora ou desligar a autoatualização no painel). Transferência ativa adia a instalação, mas um arquivo aberto por outro programa a partir da pasta do Merlin pode ser fechado junto com o app. Se NSIS e MSI estiverem instalados na **mesma** pasta, a duplicada não é removida automaticamente (por segurança); remova uma delas em **Configurações → Aplicativos** — os dados e o login em `%APPDATA%` são preservados na desinstalação.
 - **Instaladores sem assinatura digital:** o SmartScreen alerta na primeira execução (incluindo o instalador baixado pelo atualizador).
 - **Uma conta por instalação**, **sem versão Android nesta entrega** e **sem versão móvel**.
 - **Canais procurados entre as 100 conversas mais recentes** (veja a tabela de problemas).
@@ -550,6 +558,7 @@ merlin-drive/
 - A sessão MTProto é cifrada com DPAPI (`safeStorage` do Electron) e só pode ser lida pelo seu usuário do Windows no mesmo computador.
 - `api_id`/`api_hash` ficam embutidos no instalador como `resources/config.json`; não são segredo de acesso à conta.
 - Antes de executar um instalador baixado pelo atualizador, o tamanho e o SHA-256 precisam bater com o manifesto publicado no seu canal; qualquer divergência cancela a instalação e apaga o arquivo baixado.
+- A autoatualização **mantém o login salvo**: `session.bin` (DPAPI), `settings.json` e `index.db` em `%APPDATA%\Merlin Driver` e a pasta de placeholders nunca são apagados pela atualização nem pela remoção da versão antiga (`deleteAppDataOnUninstall: false` no NSIS; a limpeza do launcher é restrita ao instalador temporário em `updates/` e a uma eventual duplicada NSIS/MSI fora das áreas protegidas).
 - O renderer roda com `contextIsolation`, `sandbox` e sem `nodeIntegration`; só pode chamar os canais IPC expostos em `window.merlin`; CSP restrita a `self`.
 
 ## 11. Licença e créditos

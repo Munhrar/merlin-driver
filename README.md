@@ -4,9 +4,19 @@
 
 # Merlin Driver
 
-Seu Telegram como armazenamento em nuvem. No **Windows**, **placeholders nativos** (Cloud Files API / CfAPI): os arquivos aparecem no Explorer e ocupam **quase nada** no disco até serem abertos. No **Linux** (desde a v1.3.2), uma **pasta sincronizada** com a mesma organização por categorias e download sob demanda pelo app/painel web. O conteúdo vive em um **canal privado do Telegram** da sua própria conta; o Merlin Driver mantém apenas um índice local com metadados.
+Telegram e Google Drive como armazenamento em nuvem, numa lista só. No **Windows**, **placeholders nativos** (Cloud Files API / CfAPI): os arquivos aparecem no Explorer e ocupam **quase nada** no disco até serem abertos. No **Linux** (desde a v1.3.2), uma **pasta sincronizada** com a mesma organização por categorias e download sob demanda pelo app/painel web. O conteúdo vive nas **suas próprias contas** — canal privado do Telegram e/ou pasta **Merlin Driver** no Google Drive; o Merlin Driver mantém apenas um índice local com metadados.
 
-**Novidades da v1.3.2 — Linux (AppImage/.deb)**
+**Novidades da v1.3.3 — Google Drive**
+
+- **Dois provedores, uma lista só:** Telegram e **Google Drive** convivem nas mesmas categorias, com selo de origem em cada arquivo. Placeholders CfAPI (Windows), pasta sincronizada (Linux), painel web com streaming, renomear/lixeira/excluir, manter neste dispositivo, liberar espaço e sincronização seletiva funcionam para os dois.
+- **Conectar pelo cartão Provedores:** login oficial OAuth no navegador do sistema (PKCE), tokens cifrados no cofre do sistema (DPAPI/chaveiro) e nunca em texto puro. Desconectar apaga só o token deste computador — os arquivos remotos ficam. Dá para usar só o Google Drive, sem Telegram.
+- **Destino dos arquivos novos:** provedor **padrão** para importações e envio automático, com **exceção por categoria** (ex.: Fotos no Google Drive, Vídeos no Telegram).
+- **Pasta própria no serviço:** o Merlin cria/usa a pasta **Merlin Driver** no Google Drive, espelhando as categorias. Upload resumível para arquivos grandes, download por faixa, lixeira do próprio serviço e cota/espaço no cartão do provedor.
+- **Mudanças externas detectadas:** arquivo alterado, renomeado, movido para a lixeira ou excluído pelo celular aparece na sincronização sem duplicar e sem ressuscitar excluído.
+- **Arquitetura aberta:** qualquer outro serviço similar (Dropbox, MEGA, WebDAV, S3…) entra depois seguindo o mesmo molde de provedor, sem mexer no núcleo — guia em [docs/provedores.md](docs/provedores.md).
+
+**Inclui a v1.3.2 — Linux (AppImage/.deb)**
+
 
 - **Primeira etapa do port para Linux:** AppImage e pacote `.deb` x64 com a mesma identidade (nome, ícone, categorias). Login por QR/código, canal/índice, painel web local com streaming, renomear/lixeira/excluir, importação e envio automático da pasta funcionam como no Windows.
 - **Pasta sincronizada (sem placeholder nativo nesta etapa):** o Linux não tem CfAPI; arquivo não baixado não aparece no gerenciador de arquivos, só no app e no painel web. Abrir pelo app ou **Manter neste dispositivo** baixa para a pasta; **Liberar espaço** apaga a cópia local. Arquivo novo colocado na pasta sobe sozinho e a cópia local é mantida na pasta da categoria. Placeholder via FUSE é etapa futura.
@@ -72,7 +82,7 @@ Seu Telegram como armazenamento em nuvem. No **Windows**, **placeholders nativos
 - **Login oficial:** apenas QR Code ou código enviado pelo Telegram. O app nunca pede nem armazena a senha da conta (a senha 2FA é usada só na memória quando existe). A sessão é guardada cifrada pelo cofre do sistema (DPAPI no Windows; chaveiro GNOME/KWallet no Linux, com fallback `0600` documentado).
 - **Pasta local:** no Windows, qualquer volume NTFS local (ex.: `C:\`, `F:\`, `G:\`); no Linux, qualquer pasta gravável na sua área de usuário (ex.: `~/Merlin Driver`).
 
-> **Escopo da v1.3.2:** Windows completo (placeholders CfAPI, unidade virtual na primeira letra livre, NSIS/MSI) + **Linux etapa 1** (AppImage/.deb, pasta sincronizada sem placeholder nativo, painel web, autoatualização do AppImage) + espelho do canal principal, importação, envio automático da pasta, renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação ao Telegram; não há SFTP, múltiplos usuários/contas, macOS nem Android nesta entrega (veja [Limitações](#limitações-da-v13)).
+> **Escopo da v1.3.3:** Windows completo (placeholders CfAPI, unidade virtual na primeira letra livre, NSIS/MSI) + **Linux etapa 1** (AppImage/.deb, pasta sincronizada sem placeholder nativo, painel web, autoatualização do AppImage) + espelho do canal principal, importação, envio automático da pasta, renomear/lixeira/excluir. Editar o conteúdo de um arquivo já sincronizado continua sem propagação à nuvem; não há SFTP, múltiplos usuários/contas, macOS nem Android nesta entrega (veja [Limitações](#limitações-da-v13)).
 
 ---
 
@@ -80,7 +90,7 @@ Seu Telegram como armazenamento em nuvem. No **Windows**, **placeholders nativos
 
 - **Windows** 10 (1903 ou mais novo) ou Windows 11, x64; **ou Linux** x64 com sessão gráfica (AppImage: precisa de FUSE/`libfuse2` na maioria das distros para montar; `.deb`: Debian/Ubuntu e derivados).
 - Conta pessoal no Telegram (o app cria um canal privado chamado **Merlin Driver** na sua conta; canais antigos chamados **Merlin Drive** da mesma conta também são aceitos).
-- Pasta de destino: no Windows, volume **NTFS local e fixo** (não serve unidade de rede, pendrive FAT32/exFAT nem pasta OneDrive); no Linux, pasta gravável na sua área de usuário.
+- Pasta de destino: no Windows, volume **NTFS local e fixo** (não serve unidade de rede, pendrive FAT32/exFAT nem pasta sincronizada por outro serviço de nuvem); no Linux, pasta gravável na sua área de usuário.
 - Credenciais de API do Telegram (`api_id` e `api_hash`) — veja a seção 4.
 
 O Merlin Driver não tem servidor próprio nem conta em nuvem própria: o armazenamento é o seu canal no Telegram.
@@ -91,14 +101,14 @@ Os instaladores ficam na pasta `release/` após o build:
 
 | Arquivo | Formato |
 |---|---|
-| `release/MerlinDriver-Setup-1.3.2.exe` | Windows — instalador NSIS (recomendado) |
-| `release/MerlinDriver-Setup-1.3.2.msi` | Windows — pacote MSI |
-| `release/MerlinDriver-1.3.2.AppImage` | Linux — AppImage (recomendado; autoatualiza) |
-| `release/MerlinDriver-1.3.2.deb` | Linux — pacote Debian/Ubuntu |
+| `release/MerlinDriver-Setup-1.3.3.exe` | Windows — instalador NSIS (recomendado) |
+| `release/MerlinDriver-Setup-1.3.3.msi` | Windows — pacote MSI |
+| `release/MerlinDriver-1.3.3.AppImage` | Linux — AppImage (recomendado; autoatualiza) |
+| `release/MerlinDriver-1.3.3.deb` | Linux — pacote Debian/Ubuntu |
 
 ### 2.1 Pelo `.exe` (NSIS)
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.2.exe`.
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.3.exe`.
 2. **Aviso do SmartScreen:** o instalador não é assinado digitalmente. O Windows pode mostrar "O Windows protegeu o computador". Clique em **Mais informações → Executar assim mesmo**.
 3. Escolha a pasta de instalação (por padrão, algo como `C:\Users\<você>\AppData\Local\Programs\Merlin Driver`) e siga o assistente.
 4. O instalador cria atalhos na **Área de Trabalho** e no **Menu Iniciar** com o nome **Merlin Driver**. A instalação é por usuário (não exige administrador; o Windows pode pedir elevação apenas para registrar o atalho/desinstalador).
@@ -106,23 +116,23 @@ Os instaladores ficam na pasta `release/` após o build:
 
 ### 2.2 Pelo `.msi`
 
-1. Dê dois cliques em `MerlinDriver-Setup-1.3.2.msi` ou rode:
+1. Dê dois cliques em `MerlinDriver-Setup-1.3.3.msi` ou rode:
    ```powershell
-   msiexec /i "MerlinDriver-Setup-1.3.2.msi"
+   msiexec /i "MerlinDriver-Setup-1.3.3.msi"
    ```
 2. Idem SmartScreen: o MSI também não é assinado.
 3. Siga o assistente. Instalação por usuário, com atalho na Área de Trabalho.
 
 ### 2.3 Linux (AppImage ou .deb)
 
-- **AppImage (recomendado):** baixe `MerlinDriver-1.3.2.AppImage`, marque como executável (`chmod +x MerlinDriver-1.3.2.AppImage`) e abra. Guarde o arquivo numa pasta gravável da sua área de usuário (ex.: `~/Apps/`) para a autoatualização conseguir substituí-lo. Na maioria das distros é preciso ter o FUSE instalado (`sudo apt install libfuse2` no Ubuntu/Debian).
-- **.deb:** `sudo apt install ./MerlinDriver-1.3.2.deb`. O pacote `.deb` **não** se atualiza sozinho: baixe o `.deb` novo e instale por cima (login e dados em `~/.config/Merlin Driver` são mantidos).
+- **AppImage (recomendado):** baixe `MerlinDriver-1.3.3.AppImage`, marque como executável (`chmod +x MerlinDriver-1.3.3.AppImage`) e abra. Guarde o arquivo numa pasta gravável da sua área de usuário (ex.: `~/Apps/`) para a autoatualização conseguir substituí-lo. Na maioria das distros é preciso ter o FUSE instalado (`sudo apt install libfuse2` no Ubuntu/Debian).
+- **.deb:** `sudo apt install ./MerlinDriver-1.3.3.deb`. O pacote `.deb` **não** se atualiza sozinho: baixe o `.deb` novo e instale por cima (login e dados em `~/.config/Merlin Driver` são mantidos).
 - Diferenças para o Windows nesta etapa: **sem placeholder nativo** (arquivo não baixado só aparece no app/painel web; abrir/fixar baixa para a pasta), **sem unidade virtual** (o botão abre a pasta sincronizada) e envio automático mantém a cópia local organizada por categoria. Painel web, streaming, renomear/lixeira/excluir e sincronização seletiva funcionam igual.
 - Desinstalar: apague o AppImage (ou `sudo apt remove merlin-driver`); dados em `~/.config/Merlin Driver` e a pasta sincronizada ficam, apague manualmente se quiser remover tudo.
 
 ### 2.4 Quem já usava o "Merlin Drive" 1.0.0 ou o Merlin Driver 1.1.0
 
-- Feche o app antigo e instale o **Merlin Driver 1.3.2** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
+- Feche o app antigo e instale o **Merlin Driver 1.3.3** pelo instalador desta versão (ou use **Atualizações** dentro do 1.1.0, seção 3.6). Ele é um app separado do "Merlin Drive" 1.0.0 (pasta de instalação, atalhos e desinstalador próprios); depois de conferir que está tudo certo, desinstale o antigo em **Configurações → Aplicativos → Aplicativos instalados**.
 - Na primeira execução, o Merlin Driver copia `settings.json`, `session.bin` e `index.db` de `%APPDATA%\Merlin Drive` para `%APPDATA%\Merlin Driver` (se a pasta nova ainda não tiver dados). Sua pasta local, login, arquivos fixados e pastas desmarcadas são mantidos.
 - O canal antigo da sua conta chamado **Merlin Drive** continua sendo usado e é renomeado para **Merlin Driver** (melhor esforço). Se já existir um canal próprio chamado **Merlin Driver**, ele tem preferência.
 - **Migração do layout antigo (1.0/1.1):** na primeira sincronização, o app remove as mensagens JSON de cabeçalho/parte do canal principal, limpa as legendas técnicas dos documentos, relê os arquivos do canal e recria os placeholders já nas pastas de categoria. Ex.: os arquivos de `CUMBIA` viram `Músicas/<nome>.mp3` e a pasta antiga `CUMBIA` é removida da pasta local. Pode levar alguns instantes na primeira vez.
@@ -133,7 +143,7 @@ Os instaladores ficam na pasta `release/` após o build:
 
 - **Configurações → Aplicativos → Aplicativos instalados → Merlin Driver → Desinstalar** (ou pelo atalho do desinstalador), ou
 - Painel de Controle → Programas e Recursos, ou
-- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.2.msi`.
+- No `.msi`: `msiexec /x MerlinDriver-Setup-1.3.3.msi`.
 
 A desinstalação **não apaga** os dados locais do app (`%APPDATA%\Merlin Driver`: sessão, índice, preferências) nem o canal no Telegram. Para remover tudo, apague `%APPDATA%\Merlin Driver` depois de desinstalar. Os placeholders que já estiverem na sua pasta escolhida continuam lá: placeholders ainda na nuvem não abrem sem o app (e arquivos já baixados viram arquivos normais).
 
@@ -277,13 +287,13 @@ Com a autoatualização **desligada**, nada é baixado sozinho: aparece o aviso 
 
 **Para publicar uma atualização (dono do canal):**
 
-1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.2.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
+1. Gere os instaladores da versão nova com `npm run dist` (seção 7) ou tenha em mãos um instalador com o nome padrão `MerlinDriver-Setup-<versão>.exe` (NSIS) ou `MerlinDriver-Setup-<versão>.msi` (MSI) — por exemplo `MerlinDriver-Setup-1.3.3.exe`. A versão do nome do arquivo precisa ser maior que a versão instalada para aparecer como atualização.
 2. No app logado (com a pasta já configurada e o canal ativo), abra **Atualizações → Escolher instalador…** e selecione o arquivo. Confira a versão/tipo mostrados e confirme em **Publicar atualização**.
 3. O app envia o instalador para o canal **Merlin Driver Índice** (área reservada `.updates/windows/<versão>/`, fora da lista de arquivos), publica o manifesto JSON no mesmo canal de índice e **remove os instaladores e registros de versões anteriores** publicados pelo app. O canal principal continua só com os seus arquivos. O progresso aparece no painel e no banner de envio.
 4. Os outros computadores com esta conta passam a ver o aviso na próxima sincronização. Se você publicar o `.exe` e depois o `.msi` da mesma versão, os dois ficam no manifesto e cada computador escolhe o formato compatível com a instalação dele (NSIS ou MSI; na dúvida, NSIS).
 5. A publicação exige login da conta dona do canal; o botão não funciona no modo de desenvolvimento (`MERLIN_DEV_MOCK`).
 
-A pasta `release/atualizacao-1.3.2/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
+A pasta `release/atualizacao-1.3.3/` acompanha o `manifesto.json` de referência (tamanho e SHA-256 dos instaladores desta versão, formato `k:"u"` v1). O manifesto efetivo, com o `fid` das mensagens enviadas, é gerado e publicado pelo próprio app no passo 2; o `fid` do arquivo local é só o início do SHA-256 para conferência.
 
 > **Limite importante:** a atualização funciona entre computadores que usam **a mesma conta do Telegram** (os mesmos canais privados principal e de índice). Não há canal público/compartilhado de atualizações: contas diferentes têm canais diferentes e cada uma publica a própria atualização. Para instalar em outra conta, distribua o instalador de `release/` manualmente.
 
@@ -297,6 +307,15 @@ No cartão **Painel web local** da tela principal você liga um servidor HTTP em
 4. O painel só funciona com o **app em execução e logado** (janela aberta ou bandeja). Ao sair da conta ou fechar o app de verdade, ele para.
 
 O conceito de painel no navegador foi inspirado no [NebulaFTP](https://github.com/samucamg/NebulaFTP), de samucamg (licença MIT); a implementação é original do Merlin Driver, com a identidade visual do Merlin (logo/ícone) e um toque de gradiente espacial. Créditos em [NOTICE.md](NOTICE.md).
+
+### 3.8 Provedores: Google Drive
+
+No cartão **Provedores de armazenamento** (e também na tela inicial) você conecta o **Google Drive** pelo login oficial no navegador. O Merlin cria uma pasta **Merlin Driver** no Drive e espelha as categorias dentro dela. Arquivos dos dois provedores aparecem juntos, com selo de origem; o cartão mostra conta conectada e espaço usado/total.
+
+- **Destino:** escolha o provedor **padrão** (botão *Tornar padrão*) e, se quiser, um destino por categoria (ex.: Fotos → Google Drive). Importações e o envio automático da pasta seguem essa escolha. Arquivos que já existem não mudam de provedor sozinhos.
+- **Desconectar** apaga o token guardado neste computador e nada mais: os arquivos continuam no Drive e voltam a aparecer ao reconectar.
+- **Mudanças pelo celular:** renomear, alterar, mandar para a lixeira ou excluir dentro da pasta Merlin Driver do serviço é detectado na sincronização (verificação automática a cada minuto; **Sincronizar** força na hora).
+- Sem as credenciais do aplicativo no instalador (seção 4), o botão de conectar fica desabilitado e o resto do app funciona normalmente.
 
 ## 4. Credenciais de API (`api_id` e `api_hash`)
 
@@ -327,6 +346,30 @@ O instalador já sai de fábrica com as credenciais que estavam em `config.local
 - Depois de alterar o `config.local.json`, rode `npm run dist` novamente: o build copia o arquivo para dentro do pacote como `resources/config.json`.
 
 Segurança: `api_hash` identifica o aplicativo, não dá acesso à conta (o login continua exigindo QR Code ou código oficial). Ainda assim, não publique o `config.local.json` nem o instalador com credenciais pessoais em repositórios públicos.
+
+### 4.1 Credenciais Google Drive (opcionais)
+
+Para o botão de conectar funcionar, o instalador precisa das credenciais OAuth do **aplicativo** (não da sua conta). Elas entram no mesmo `config.local.json`, ao lado de `api_id`/`api_hash`, e nunca vão para o código-fonte:
+
+```json
+{
+  "api_id": 12345678,
+  "api_hash": "0123456789abcdef0123456789abcdef",
+  "google_client_id": "....apps.googleusercontent.com",
+  "google_client_secret": "..."
+}
+```
+
+**Google Drive** (escopo mínimo `drive.file`: o app só enxerga arquivos/pastas que ele mesmo criou):
+
+1. Acesse o [Google Cloud Console](https://console.cloud.google.com/), crie um projeto (ex.: `Merlin Driver`).
+2. Em **APIs e serviços → Biblioteca**, ative a **Google Drive API**.
+3. Em **Tela de consentimento OAuth**, configure como **Externo**, nome `Merlin Driver` e adicione seu e-mail como usuário de teste (enquanto o app não for verificado pelo Google, só contas de teste conectam — para uso pessoal, basta a sua).
+4. Em **Credenciais → Criar credenciais → ID do cliente OAuth**, tipo **Aplicativo para computador** (Desktop). Copie o **ID do cliente** e o **segredo** para `google_client_id`/`google_client_secret`.
+5. Gere o instalador de novo (`npm run dist` / `npm run dist:linux`). No build automático do GitHub, cadastre os secrets `MERLIN_GOOGLE_CLIENT_ID` e `MERLIN_GOOGLE_CLIENT_SECRET`.
+
+
+Os tokens da **sua conta** nunca ficam no instalador: nascem no login OAuth de cada computador e ficam cifrados no cofre do sistema.
 
 ## 5. Como funciona por dentro
 
@@ -377,7 +420,7 @@ Arquivos de uma parte só não precisam de registro `k:"m"`: são indexados dire
 Manifesto de atualização (`k:"u"`, no canal de índice, ≤ 1024 caracteres):
 
 ```json
-{"v":1,"k":"u","app":"windows","ver":"1.3.2","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.2.exe","size":113000000,"sha256":"<sha256>"}]}
+{"v":1,"k":"u","app":"windows","ver":"1.3.3","at":1766520000,"notes":"","files":[{"kind":"nsis","fid":"a1b2c3d4e5f60708","name":"MerlinDriver-Setup-1.3.3.exe","size":113000000,"sha256":"<sha256>"}]}
 ```
 
 - `k:"u"` identifica o manifesto; `ver` é a versão publicada; `files` lista os instaladores disponíveis no mesmo manifesto (`nsis` e/ou `msi`), cada um com `fid` (id do registro/arquivo no índice), nome padrão, tamanho e SHA-256.
@@ -569,7 +612,7 @@ merlin-drive/
 | Não aparece aviso de atualização mesmo após publicar | Sincronize (**Sincronizar** ou **Verificar atualizações**). O instalador só aparece como atualização se a versão do nome (`MerlinDriver-Setup-<versão>`) for **maior** que a instalada e o manifesto tiver sido publicado no mesmo canal. |
 | "O instalador da atualização ainda não está no índice local. Use Sincronizar (ou Reconstruir índice)…" | O manifesto chegou ao índice, mas as mensagens do instalador ainda não foram lidas (histórico parcial). Rode **Sincronizar** ou **Reconstruir índice** e tente de novo. |
 | "O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado." | O download corrompeu ou o manifesto não corresponde ao arquivo do canal. O instalador baixado foi apagado; use **Tentar de novo**/**Reconstruir índice** ou republique o instalador. |
-| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.2.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
+| "Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi" | Renomeie o arquivo para o padrão (ex.: `MerlinDriver-Setup-1.3.3.exe`) antes de publicar; nomes antigos `MerlinDrive-Setup-...` não são aceitos. |
 | Não consigo publicar atualização | A publicação exige login na conta dona do canal, pasta configurada e não funciona em `MERLIN_DEV_MOCK`. Verifique a mensagem no painel (ex.: limite de legenda, permissão no canal). |
 | App não reabre depois de instalar atualização | Se o instalador foi para outra pasta ou o processo não pôde ser reiniciado, abra o Merlin Driver pelo atalho; a versão nova já está instalada. O instalador baixado em `%APPDATA%\Merlin Driver\updates\` é apagado pelo launcher. |
 
@@ -591,7 +634,10 @@ merlin-drive/
 - **Linux sem placeholder nativo (etapa 1):** arquivo não baixado não aparece no gerenciador de arquivos; abrir pelo app baixa o arquivo inteiro antes de abrir. FUSE é etapa futura. A bandeja depende do ambiente gráfico (GNOME pode exigir extensão de AppIndicator); sem bandeja, fechar a janela encerra o app.
 - **Autoatualização e fechamento:** com a autoatualização ligada, o app fecha sozinho após o aviso de 30 segundos (dá para adiar 1 hora ou desligar a autoatualização no painel). Transferência ativa adia a instalação, mas um arquivo aberto por outro programa a partir da pasta do Merlin pode ser fechado junto com o app. Se NSIS e MSI estiverem instalados na **mesma** pasta, a duplicada não é removida automaticamente (por segurança); remova uma delas em **Configurações → Aplicativos** — os dados e o login em `%APPDATA%` são preservados na desinstalação.
 - **Instaladores sem assinatura digital:** o SmartScreen alerta na primeira execução (incluindo o instalador baixado pelo atualizador).
-- **Uma conta por instalação**, **sem versão Android nesta entrega** e **sem versão móvel**.
+- **Uma conta por provedor por instalação** (um Telegram, um Google Drive), **sem versão Android nesta entrega** e **sem versão móvel**.
+- **Google Drive com escopo `drive.file`:** o Merlin só enxerga a pasta/arquivos que ele mesmo criou. Arquivo que você arrastar manualmente para a pasta Merlin Driver pelo site do Drive pode não aparecer no app; importe pelo Merlin. Enquanto o app OAuth não for verificado pelo Google, só contas cadastradas como usuárias de teste conectam.
+- **Conflitos de conteúdo:** editar o arquivo na nuvem pelo celular substitui a cópia local na sincronização (a versão da nuvem vence); editar a cópia local de um arquivo já sincronizado continua sem subir automaticamente. Renomear/lixeira/excluir é pelo app/painel web.
+- **Cotas do serviço:** o Google Drive tem limites de espaço e de chamadas de API; o Merlin respeita com nova tentativa e espera crescente, mas conta cheia ou limite estourado aparece como erro do provedor no cartão.
 - **Canais procurados entre as 100 conversas mais recentes** (veja a tabela de problemas).
 - **Logs** apenas no console; sem tela de diagnóstico no app.
 - **Renomear/mover/apagar no Explorer** um arquivo já sincronizado não reflete no canal; o próximo **Sincronizar** recria o caminho do índice. Renomear/lixeira/excluir de verdade é pelo app ou pelo painel web. Um arquivo novo movido para dentro da pasta do Merlin Driver é enviado como nova entrada.
@@ -600,7 +646,7 @@ merlin-drive/
 ## 10. Privacidade e segurança
 
 - O Merlin Driver não tem servidor próprio, telemetria nem analytics. O painel web é um servidor HTTP **local**, desligado por padrão, em `127.0.0.1` e com token; liberar a rede local é opcional e o token equivale a uma senha de acesso total aos arquivos.
-- O conteúdo dos arquivos e os instaladores de atualização ficam no seu canal privado do Telegram, sujeito aos termos e à criptografia do Telegram (nuvem do Telegram; não é criptografia ponta a ponta de conversa secreta).
+- O conteúdo dos arquivos e os instaladores de atualização ficam nas suas próprias contas (canal privado do Telegram e/ou pasta Merlin Driver no Google Drive), sujeitos aos termos de cada serviço. Tokens OAuth do Drive ficam cifrados no cofre do sistema (`provider-*.bin`), nunca em texto puro; desconectar apaga o token local.
 - A senha 2FA nunca é gravada: é usada na memória para derivar a chave SRP do login e descartada.
 - A sessão MTProto é cifrada pelo cofre do sistema (`safeStorage` do Electron: DPAPI no Windows; chaveiro GNOME/KWallet no Linux) e só pode ser lida pelo seu usuário no mesmo computador. No Linux sem chaveiro na sessão gráfica, o fallback é arquivo `session.bin` com permissão `0600` e conteúdo apenas ofuscado — protege de outros usuários da máquina, não de quem já acessa a sua conta; a tela de login avisa quando esse fallback está em uso.
 - `api_id`/`api_hash` ficam embutidos no instalador como `resources/config.json`; não são segredo de acesso à conta.

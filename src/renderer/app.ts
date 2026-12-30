@@ -24,7 +24,15 @@ interface FileView {
   pinned: boolean;
   selected: boolean;
   topFolder: string;
+  provider: string;
+  providerLabel: string;
   downloading: { done: number; total: number } | null;
+}
+
+interface ProviderView {
+  id: string; label: string; configured: boolean; connected: boolean;
+  accountLabel: string; usedBytes: number | null; totalBytes: number | null;
+  error: string; isDefault: boolean;
 }
 
 interface FolderView {
@@ -104,6 +112,9 @@ interface UiState {
   update: UpdateView;
   drive: VirtualDriveInfo | null;
   web: { enabled: boolean; running: boolean; port: number; lan: boolean; url: string; error: string; token: string };
+  providers: ProviderView[];
+  defaultProvider: string;
+  categoryProviders: Record<string, string>;
 }
 
 declare global {
@@ -388,7 +399,7 @@ function renderLogin(force = false): void {
             : 'Sessão cifrada pelo cofre do Windows (DPAPI).'} Login só por QR Code ou código oficial — o app nunca pede sua senha.</div></div>
         </div>
       </div>
-      <div class="login-foot">v${esc(S.version)} · ${linux ? 'Linux x64 (AppImage/.deb) · pasta sincronizada' : 'Windows 10/11 x64 · pasta em volume NTFS'} · seu Telegram é o único armazenamento</div>
+      <div class="login-foot">v${esc(S.version)} · ${linux ? 'Linux x64 (AppImage/.deb) · pasta sincronizada' : 'Windows 10/11 x64 · pasta em volume NTFS'} · Telegram e Google Drive como armazenamento</div>
     </div>`;
 
   let panel = '';
@@ -504,7 +515,13 @@ function renderLogin(force = false): void {
     }
   }
 
-  view.innerHTML = `<div class="login-card">${brand}<div class="login-panel">${panel}</div></div>`;
+  const ext = (S.providers || []).filter((p) => p.id !== 'telegram');
+  const extPanel = ext.length ? `<div class="auth-card" style="margin-top:14px">
+      <h2 class="auth-title">Ou use outra nuvem</h2>
+      <p class="auth-desc">Conecte o Google Drive e use o Merlin Driver sem o Telegram — ou junto com ele, na mesma lista de arquivos.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${ext.map((p) => `<button class="btn btn-ghost" data-action="provider-connect" data-provider="${esc(p.id)}" ${p.configured ? '' : 'disabled title="Credenciais do app não configuradas neste instalador"'}>${ic('cloud', 14)} Conectar ${esc(p.label)}</button>`).join('')}</div>
+    </div>` : '';
+  view.innerHTML = `<div class="login-card">${brand}<div class="login-panel">${panel}${extPanel}</div></div>`;
   wireLogin();
 }
 
@@ -689,7 +706,7 @@ function fileRow(f: FileView): string {
   const actions = inTrash
     ? [
         `<button class="btn btn-soft btn-sm" data-action="file-restore" data-rel="${esc(f.path)}" title="Restaurar para a pasta da categoria">${ic('restore', 13)} Restaurar</button>`,
-        `<button class="btn btn-danger-soft btn-sm" data-action="file-delete" data-rel="${esc(f.path)}" title="Excluir de vez (apaga as mensagens do Telegram)">${ic('trash', 13)} Excluir de vez</button>`,
+        `<button class="btn btn-danger-soft btn-sm" data-action="file-delete" data-rel="${esc(f.path)}" title="Excluir de vez do provedor de origem">${ic('trash', 13)} Excluir de vez</button>`,
       ].join('')
     : [
     `<button class="btn btn-ghost btn-sm" data-action="open" data-rel="${esc(f.path)}" ${busy ? 'disabled' : ''} title="Abrir (baixa sob demanda)">${ic('open', 13)} Abrir</button>`,
@@ -710,6 +727,7 @@ function fileRow(f: FileView): string {
       <div class="file-name-wrap">
         <span class="file-name" title="${esc(f.path)}">${displayName}</span>
       </div>
+      <span class="provider-badge" title="Guardado em ${esc(f.providerLabel)}">${esc(f.providerLabel)}</span>
       ${f.pinned ? `<span class="pin-flag" title="Fixado neste dispositivo">${ic('pin', 12)}</span>` : ''}
     </div>
     <div class="size-cell">${fmtBytes(f.size)}</div>
@@ -777,7 +795,7 @@ function renderUploadBanner(u: UploadSnapshot | null): string {
           : 'Calculando integridade (SHA-256)'
         : u.purpose === 'update'
           ? 'Enviando atualização para o Telegram'
-          : 'Enviando para o Telegram';
+          : 'Enviando para a nuvem';
   const pct = u.total > 0 ? Math.min(100, Math.round((u.done / u.total) * 100)) : 0;
   return `<div class="upload-banner ${u.purpose === 'update' ? 'pub' : ''}">
     <div class="ub-main">
@@ -863,6 +881,46 @@ function updateBanner(u: UpdateView): string {
   return '';
 }
 
+function providersCard(st: UiState): string {
+  const cats = ['Fotos', 'Vídeos', 'Músicas', 'Documentos', 'Aplicativos', 'Compactados', 'Outros'];
+  const connected = st.providers.filter((p) => p.connected);
+  const cards = st.providers.map((p) => {
+    const quota = p.usedBytes !== null
+      ? `${fmtBytes(p.usedBytes)}${p.totalBytes ? ` de ${fmtBytes(p.totalBytes)}` : ''} usados`
+      : p.id === 'telegram' ? 'Espaço do canal privado' : 'Espaço aparece após sincronizar';
+    const status = p.connected
+      ? `Conectado${p.accountLabel ? ` · ${esc(p.accountLabel)}` : ''}`
+      : p.configured ? 'Não conectado' : 'Credenciais do app não configuradas neste instalador';
+    const actions = p.id === 'telegram'
+      ? (p.connected ? '<span class="ws-sub">Login pelo QR/código</span>' : '<span class="ws-sub">Entre pelo QR/código</span>')
+      : p.connected
+        ? `<button class="btn btn-danger-soft btn-sm" data-action="provider-disconnect" data-provider="${esc(p.id)}">Desconectar</button>`
+        : `<button class="btn btn-primary btn-sm" data-action="provider-connect" data-provider="${esc(p.id)}" ${p.configured ? '' : 'disabled'}>Conectar</button>`;
+    return `<div class="provider-card ${p.connected ? 'on' : ''}">
+      <div class="provider-head"><span class="provider-name">${ic('cloud', 15)} ${esc(p.label)}</span>${p.isDefault ? '<span class="provider-badge">Padrão</span>' : ''}</div>
+      <div class="ws-sub">${status}</div>
+      <div class="ws-sub">${quota}</div>
+      ${p.error ? `<div class="ws-sub" style="color:#ffb3bf">${esc(p.error)}</div>` : ''}
+      <div class="provider-actions">${actions}
+      ${p.connected && !p.isDefault ? `<button class="btn btn-ghost btn-sm" data-action="provider-default" data-provider="${esc(p.id)}">Tornar padrão</button>` : ''}</div>
+    </div>`;
+  }).join('');
+  const catRows = cats.map((cat) => {
+    const cur = st.categoryProviders[cat] || '';
+    const opts = [`<option value="" ${!cur ? 'selected' : ''}>Padrão (${esc(st.providers.find((p) => p.id === st.defaultProvider)?.label || 'Telegram')})</option>`]
+      .concat(connected.map((p) => `<option value="${esc(p.id)}" ${cur === p.id ? 'selected' : ''}>${esc(p.label)}</option>`)).join('');
+    return `<label class="provider-cat"><span>${esc(cat)}</span><select data-action="provider-category" data-category="${esc(cat)}">${opts}</select></label>`;
+  }).join('');
+  return `<section class="card workspace" style="margin-top:14px">
+    <div class="workspace-head"><div class="ws-title-wrap"><div>
+      <h2 class="ws-title">${ic('cloud', 15)} Provedores de armazenamento</h2>
+      <div class="ws-sub">Telegram e Google Drive convivem na mesma lista. Importações e envio automático vão para o provedor padrão, ou para o escolhido por categoria. Desconectar apaga só o token deste computador — os arquivos remotos ficam.</div>
+    </div></div></div>
+    <div class="provider-grid">${cards}</div>
+    <div class="provider-cats"><div class="ws-sub" style="margin-bottom:8px"><b>Destino por categoria</b></div><div class="provider-cat-grid">${catRows}</div></div>
+  </section>`;
+}
+
 function renderMain(st: UiState, force = false): void {
   const loginView = $('#login-view');
   const mainView = $('#main-view');
@@ -917,8 +975,8 @@ function renderMain(st: UiState, force = false): void {
         : (st.helperReady ? 'Provedor CfAPI conectado · placeholders ativos' : st.helperError ? 'Provedor CfAPI com erro' : 'Iniciando provedor CfAPI…')}</div>
       <div class="stat-sub" style="margin-top:4px">${ic('drive', 12)} ${driveSub}</div>
       <div class="stat-sub" style="margin-top:4px">${ic('info', 12)} ${linux
-        ? 'Arquivos colocados aqui são enviados à nuvem do Telegram e a cópia local é mantida, organizada na pasta da categoria. Use <b>Liberar espaço</b> para apagar a cópia local sem tocar na nuvem.'
-        : 'Arquivos colocados aqui são enviados à nuvem do Telegram e a cópia dentro do Merlin Driver é apagada após o envio — seu original fora daqui não é afetado. <b>Copiar e colar</b> é o recomendado para manter o original; recortar e colar também funciona.'}</div>
+        ? 'Arquivos colocados aqui são enviados à nuvem do provedor escolhido e a cópia local é mantida, organizada na pasta da categoria. Use <b>Liberar espaço</b> para apagar a cópia local sem tocar na nuvem.'
+        : 'Arquivos colocados aqui são enviados à nuvem do provedor escolhido e a cópia dentro do Merlin Driver é apagada após o envio — seu original fora daqui não é afetado. <b>Copiar e colar</b> é o recomendado para manter o original; recortar e colar também funciona.'}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
         <button class="btn btn-primary btn-sm" data-action="open-drive" ${drv?.mounted ? '' : 'disabled'}>${ic('drive', 14)} ${linux ? 'Abrir pasta' : `Abrir ${drv?.mounted ? `${esc(drv.letter)}:` : 'unidade'}`}</button>
         <button class="btn btn-ghost btn-sm" data-action="root-choose">${ic('folderPlus', 14)} Alterar pasta</button>
@@ -953,7 +1011,7 @@ function renderMain(st: UiState, force = false): void {
   } else if (st.stats.downloading > 0) {
     healthClass = 'busy';
     healthText = `Baixando ${st.stats.downloading} ${st.stats.downloading === 1 ? 'arquivo' : 'arquivos'}…`;
-    healthSub = 'Sob demanda, direto do Telegram';
+    healthSub = 'Sob demanda, direto do provedor de origem';
   }
 
   const hero = `<div class="hero-grid">
@@ -984,7 +1042,7 @@ function renderMain(st: UiState, force = false): void {
     listHtml = `<div class="empty-state">
       <div class="empty-art">${ic('cloud', 34)}</div>
       <h3 class="empty-title">Nenhum arquivo no Merlin Driver ainda</h3>
-      <p class="empty-text">Importe arquivos ou uma pasta inteira. O Merlin Driver separa tudo automaticamente em <b>Fotos</b>, <b>Vídeos</b>, <b>Músicas</b>, <b>Documentos</b>, <b>Aplicativos</b>, <b>Compactados</b> e <b>Outros</b> — os arquivos vão para o seu canal privado no Telegram e aparecem aqui como placeholders; o conteúdo só é baixado quando você abrir.</p>
+      <p class="empty-text">Importe arquivos ou uma pasta inteira. O Merlin Driver separa tudo automaticamente em <b>Fotos</b>, <b>Vídeos</b>, <b>Músicas</b>, <b>Documentos</b>, <b>Aplicativos</b>, <b>Compactados</b> e <b>Outros</b> — os arquivos vão para o provedor escolhido (Telegram ou Google Drive) e aparecem aqui como placeholders; o conteúdo só é baixado quando você abrir.</p>
       <div class="empty-actions">
         <button class="btn btn-primary" data-action="import-files" ${importingBusy || !st.helperReady ? 'disabled' : ''}>${ic('plus', 15)} Importar arquivos</button>
         <button class="btn btn-ghost" data-action="import-folder" ${importingBusy || !st.helperReady ? 'disabled' : ''}>${ic('folderPlus', 15)} Importar pasta</button>
@@ -1035,6 +1093,7 @@ function renderMain(st: UiState, force = false): void {
   content.innerHTML = `<div class="container">
     ${updateBanner(st.update)}
     ${hero}
+    ${providersCard(st)}
     ${webCard}
     <section class="card workspace">
       <div class="workspace-head">
@@ -1078,6 +1137,30 @@ function renderMain(st: UiState, force = false): void {
 async function act(action: string, el: HTMLElement): Promise<void> {
   const rel = el.dataset.rel || '';
   switch (action) {
+    case 'provider-connect': {
+      const id = el.dataset.provider || '';
+      toast('info', 'Abrindo o navegador para autorizar o provedor…');
+      const res = await invoke('provider:connect', id);
+      if (res?.ok) toast('ok', 'Provedor conectado e sincronizado.');
+      else toast('error', res?.message || 'Não foi possível conectar o provedor.');
+      await refresh(true);
+      return;
+    }
+    case 'provider-disconnect': {
+      const id = el.dataset.provider || '';
+      const ok = await showModal({ title: 'Desconectar provedor', text: 'O token guardado neste computador será apagado. Os arquivos continuam no provedor e voltam a aparecer ao reconectar.', confirmLabel: 'Desconectar' });
+      if (!ok) return;
+      const res = await invoke('provider:disconnect', id);
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Provedor desconectado.' : res?.message || 'Falha ao desconectar.');
+      await refresh(true);
+      return;
+    }
+    case 'provider-default': {
+      const res = await invoke('provider:set-default', el.dataset.provider || '');
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Provedor padrão atualizado.' : res?.message || 'Falha.');
+      await refresh(true);
+      return;
+    }
     case 'root-choose': {
       if (S?.rootPath) {
         const ok = await showModal({
@@ -1717,6 +1800,13 @@ function wireEvents(): void {
       await refresh(true);
       return;
     }
+    const sel = e.target as HTMLSelectElement;
+    if (sel && sel.dataset.action === 'provider-category') {
+      const res = await invoke('provider:set-category', sel.dataset.category || '', sel.value);
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Destino da categoria atualizado.' : res?.message || 'Falha.');
+      await refresh(true);
+      return;
+    }
     if (!input || input.dataset.action !== 'folder-toggle') return;
     const folder = input.dataset.folder || '';
     const selected = input.checked;
@@ -1868,7 +1958,7 @@ async function refresh(force = false): Promise<void> {
   try {
     const st: UiState = await invoke('state:get');
     S = st;
-    if (st.loggedIn) {
+    if (st.loggedIn || st.providers?.some((p) => p.connected)) {
       if (st.upload) lastUpload = st.upload;
       else if (!st.uploading) lastUpload = null;
       renderMain(st, force);
@@ -1892,6 +1982,6 @@ window.addEventListener('DOMContentLoaded', () => {
   wireEvents();
   void refresh(true);
   setInterval(() => {
-    if (S?.loggedIn) void refresh();
+    if (S?.loggedIn || S?.providers?.some((p) => p.connected)) void refresh();
   }, 2000);
 });

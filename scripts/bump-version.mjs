@@ -83,13 +83,13 @@ replaceOnce('src/main/telegram.ts', 'o appVersion', /appVersion:\s*'[^']+'/, `ap
   const rel = 'src/main/core.ts';
   const before = readRel(rel);
   // Exclui o instalador fake 9.9.9 do modo dev mock (MERLIN_DEV_UPDATE), que precisa continuar 9.9.9.
-  const re = /MerlinDriver-Setup-(?!9\.9\.9\.)\d+\.\d+\.\d+\.(exe|msi)/g;
+  const re = /MerlinDriver-(?:Setup-)?(?!9\.9\.9\.)\d+\.\d+\.\d+\.(exe|msi|AppImage|deb)/g;
   if (!re.test(before)) {
     console.error(`ERRO: nao encontrei o exemplo de instalador em ${rel}.`);
     process.exit(1);
   }
   re.lastIndex = 0;
-  writeRel(rel, before.replace(re, `MerlinDriver-Setup-${target}.$1`));
+  writeRel(rel, before.replace(re, (m, ext) => m.includes('-Setup-') ? `MerlinDriver-Setup-${target}.${ext}` : `MerlinDriver-${target}.${ext}`));
 }
 
 // 5) README: referencias mecanicas da versao antiga para a nova (texto de novidades e manual).
@@ -100,6 +100,8 @@ replaceOnce('src/main/telegram.ts', 'o appVersion', /appVersion:\s*'[^']+'/, `ap
   const pairs = [
     [/MerlinDriver-Setup-\d+\.\d+\.\d+\.exe/g, `MerlinDriver-Setup-${target}.exe`],
     [/MerlinDriver-Setup-\d+\.\d+\.\d+\.msi/g, `MerlinDriver-Setup-${target}.msi`],
+    [/MerlinDriver-\d+\.\d+\.\d+\.AppImage/g, `MerlinDriver-${target}.AppImage`],
+    [/MerlinDriver-\d+\.\d+\.\d+\.deb/g, `MerlinDriver-${target}.deb`],
     [/release\/atualizacao-\d+\.\d+\.\d+\//g, `release/atualizacao-${target}/`],
     [/"ver":"\d+\.\d+\.\d+"/g, `"ver":"${target}"`],
     [/\*\*Escopo da v\d+\.\d+\.\d+:\*\*/g, `**Escopo da v${target}:**`],

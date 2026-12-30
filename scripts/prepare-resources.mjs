@@ -36,8 +36,9 @@ const target = join(buildDir, 'config.json');
 writeFileSync(target, JSON.stringify({ api_id: id, api_hash: hash }, null, 2), 'utf8');
 console.log(`config ok -> build/config.json (api_id ${String(id).slice(0, 2)}***, api_hash ${hash.length} chars)`);
 
+const linuxOnly = process.argv.includes('--linux');
 const helper = join(buildDir, 'MerlinCf.exe');
-if (!existsSync(helper)) {
+if (!linuxOnly && !existsSync(helper)) {
   console.log('MerlinCf.exe ausente; compilando...');
   const r = spawnSync(process.execPath, [join(repo, 'scripts', 'build-native.mjs')], { stdio: 'inherit' });
   if (r.status !== 0 || !existsSync(helper)) {
@@ -45,15 +46,19 @@ if (!existsSync(helper)) {
     process.exit(1);
   }
 }
-console.log(`helper ok -> build/MerlinCf.exe (${statSync(helper).size} bytes)`);
+if (linuxOnly) console.log('linux: MerlinCf.exe nao e usado (sem CfAPI); pulando helper Windows.');
+else console.log(`helper ok -> build/MerlinCf.exe (${statSync(helper).size} bytes)`);
 
-const brandIcon = join(repo, 'brand', 'merlin-driver-icon-256.png');
-if (!existsSync(brandIcon) || !existsSync(join(buildDir, 'icon.ico')) || !existsSync(join(buildDir, 'icon.png'))) {
+const brandIcon = join(repo, 'brand', 'merlin-driver-icon-512.png');
+if (linuxOnly && existsSync(brandIcon) && !existsSync(join(buildDir, 'icon.png'))) {
+  copyFileSync(brandIcon, join(buildDir, 'icon.png'));
+}
+if (!existsSync(brandIcon) || (!linuxOnly && !existsSync(join(buildDir, 'icon.ico'))) || !existsSync(join(buildDir, 'icon.png'))) {
   console.log('logo ausente; aplicando pacote de marca (merlin-drive-logo-pack.zip)...');
   const r = spawnSync(process.execPath, [join(repo, 'scripts', 'apply-logo.mjs')], { stdio: 'inherit' });
   if (r.status !== 0) process.exit(1);
 }
-for (const icon of ['icon.ico', 'icon.png']) {
+for (const icon of linuxOnly ? ['icon.png'] : ['icon.ico', 'icon.png']) {
   const p = join(buildDir, icon);
   if (!existsSync(p)) {
     console.error(`ERRO: ${icon} nao encontrado em build/ apos aplicar o logo.`);

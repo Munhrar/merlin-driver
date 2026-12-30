@@ -1,0 +1,2852 @@
+// Nucleo do Merlin Driver: login Telegram, indice SQLite, importacao, sincronizacao de metadados,
+// placeholders CfAPI e streaming sob demanda para o MerlinCf.exe.
+import { app, dialog, shell, type BrowserWindow } from 'electron';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream, existsSync, readdirSync, statSync, watch, type FSWatcher, type Stats } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import QRCode from 'qrcode';
+import { CfBridge, type FetchRequest, type PlaceholderItem, type PlaceholderStat } from './cf';
+import {
+  clearSession, loadApiConfig, loadSession, loadSettings, saveSession, saveSettings, userDataDir,
+  type ApiConfig, type Settings,
+} from './config';
+import { IndexDb, type FileRow, type PartRow } from './db';
+import {
+  CHANNEL_TITLE, humanError, partMax, TelegramService,
+  type HistoryMessage, type HistoryPartDoc, type UserInfo,
+} from './telegram';
+import { CATEGORY_ORDER, categoryForFile, categoryPathForFile, categoryRank, isCategoryName } from './categorize';
+import {
+  compareVersions, isInternalPath, parseInstallerName, parseUpdateManifest, updateFilePath,
+  type InstallerKind, type UpdateFileEntry, type UpdateManifest,
+} from './update';
+import {
+  deriveRelPath, fallbackDocName, makeFileMetaRecord, parseFileMetaRecord, parseLegacyMeta,
+  sanitizeFileName, type FileMetaRecord,
+} from './channel';
+import { ensureVirtualDrive, inspectVirtualDrive, type VirtualDriveInfo } from './drive';
+import { WebPanel, type WebFile, type WebPanelStatus } from './webpanel';
+import {
+  canonicalCategoryName, isIgnoredLocalDir, isIgnoredLocalName, mapLocalFilePath, mergeLocalFolderNames, normalizeDiskRel,
+} from './local';
+
+export type CoreEvent =
+  | { type: 'auth:qr'; url: string; expires: number; dataUrl: string }
+  | { type: 'auth:status'; phase: string; message: string }
+  | { type: 'auth:password-required'; hint: string; scope: 'qr' | 'phone' }
+  | { type: 'auth:code-required'; viaApp: boolean }
+  | { type: 'auth:error'; message: string; scope?: string }
+  | { type: 'auth:reset' }
+  | { type: 'auth:success'; user: UserInfo }
+  | { type: 'state' }
+  | { type: 'log'; message: string }
+  | { type: 'toast'; kind: 'info' | 'ok' | 'error'; message: string }
+  | { type: 'upload'; rel: string; label: string; purpose: 'import' | 'update'; phase: 'hash' | 'upload' | 'done' | 'error'; done: number; total: number; index: number; count: number; message?: string };
+
+export interface AuthSnapshot {
+  qrUrl: string | null;
+  qrDataUrl: string | null;
+  qrExpires: number;
+  qrActive: boolean;
+  waitingPassword: boolean;
+  passwordHint: string;
+  passwordScope: 'qr' | 'phone' | '';
+  waitingCode: boolean;
+  codeViaApp: boolean;
+  phone: string;
+}
+
+export interface FileView {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  onDisk: number;
+  state: 'cloud' | 'local' | 'partial' | 'downloading' | 'pinned' | 'missing';
+  pinned: boolean;
+  selected: boolean;
+  topFolder: string;
+  downloading: { done: number; total: number } | null;
+}
+
+export interface FolderView {
+  name: string;
+  selected: boolean;
+  files: number;
+  bytes: number;
+  localBytes: number;
+  pinned: number;
+  isCategory: boolean;
+  // pasta criada pelo usuario no Explorer que ainda nao tem arquivos sincronizados
+  localOnly: boolean;
+}
+
+export interface UploadSnapshot {
+  rel: string;
+  label: string;
+  purpose: 'import' | 'update';
+  phase: 'hash' | 'upload' | 'done' | 'error';
+  done: number;
+  total: number;
+  index: number;
+  count: number;
+  message?: string;
+}
+
+export type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'installing' | 'error';
+
+export interface UpdateView {
+  current: string;
+  hasManifest: boolean;
+  latest: string | null;
+  available: boolean;
+  notes: string;
+  publishedAt: number;
+  kind: InstallerKind | null;
+  size: number;
+  phase: UpdatePhase;
+  progressDone: number;
+  progressTotal: number;
+  error: string;
+}
+
+export interface UiState {
+  version: string;
+  apiConfigured: boolean;
+  apiError: string;
+  loggedIn: boolean;
+  user: UserInfo | null;
+  rootPath: string | null;
+  defaultRootSuggestion: string;
+  channel: { id: string; title: string } | null;
+  helperReady: boolean;
+  helperError: string;
+  syncing: boolean;
+  syncError: string;
+  files: FileView[];
+  folders: FolderView[];
+  stats: { files: number; totalBytes: number; localBytes: number; pinned: number; downloading: number; selectedBytes: number };
+  auth: AuthSnapshot;
+  uploading: boolean;
+  upload: UploadSnapshot | null;
+  update: UpdateView;
+  drive: VirtualDriveInfo | null;
+  web: WebPanelStatus & { token: string };
+}
+
+interface ActiveFetch {
+  fid: number;
+  rel: string;
+  fileId: string;
+  offset: number;
+  length: number;
+  done: number;
+  total: number;
+  cancelled: boolean;
+}
+
+export const TRASH_FOLDER = 'Lixeira';
+const WINDOW = 512 * 1024;
+const SEND_CHUNK = 128 * 1024;
+
+export function topFolderOf(rel: string): string {
+  const i = rel.indexOf('/');
+  return i >= 0 ? rel.slice(0, i) : '';
+}
+
+export function normalizeRel(input: string): string {
+  const parts = String(input || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+  return parts.join('/');
+}
+
+function safeJoin(root: string, rel: string): string | null {
+  const norm = normalizeRel(rel);
+  if (!norm) return null;
+  const full = resolve(root, ...norm.split('/'));
+  const rootResolved = resolve(root);
+  if (full !== rootResolved && !full.startsWith(rootResolved + sep)) return null;
+  return full;
+}
+
+function sha256Range(file: string, start: number, length: number, onProgress?: (done: number) => void): Promise<string> {
+  return new Promise((resolveP, rejectP) => {
+    if (length <= 0) {
+      rejectP(new Error('intervalo vazio para hash'));
+      return;
+    }
+    const h = createHash('sha256');
+    let done = 0;
+    let lastTick = 0;
+    const s = createReadStream(file, { start, end: start + length - 1 });
+    s.on('data', (chunk: Buffer | string) => {
+      const b = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      h.update(b);
+      done += b.length;
+      const now = Date.now();
+      if (onProgress && now - lastTick >= 120) {
+        lastTick = now;
+        onProgress(done);
+      }
+    });
+    s.on('error', rejectP);
+    s.on('end', () => {
+      if (onProgress) onProgress(done);
+      resolveP(h.digest('hex'));
+    });
+  });
+}
+
+async function walkFiles(dir: string, prefix = ''): Promise<Array<{ abs: string; rel: string }>> {
+  const out: Array<{ abs: string; rel: string }> = [];
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const e of entries) {
+    const abs = join(dir, e.name);
+    const rel = prefix ? `${prefix}/${e.name}` : e.name;
+    if (e.isDirectory()) {
+      out.push(...(await walkFiles(abs, rel)));
+    } else if (e.isFile()) {
+      out.push({ abs, rel });
+    }
+  }
+  return out;
+}
+
+export async function validateRootFolder(dir: string): Promise<{ ok: boolean; message?: string }> {
+  if (!dir || dir.startsWith('\\\\') || dir.startsWith('//')) {
+    return { ok: false, message: 'Escolha uma pasta em um disco local (ex.: C:\\, F:\\, G:\\). Caminhos de rede não são suportados.' };
+  }
+  if (!/^[A-Za-z]:[\\/]/.test(dir)) {
+    return { ok: false, message: 'Escolha uma pasta em um disco local com letra de unidade (ex.: F:\\Merlin Driver).' };
+  }
+  const letter = dir[0].toUpperCase();
+  const ps = `try { $v = Get-Volume -DriveLetter ${letter} -ErrorAction Stop; @{ fs = [string]$v.FileSystem; dt = [string]$v.DriveType; label = [string]$v.FileSystemLabel } | ConvertTo-Json -Compress } catch { @{ error = $_.Exception.Message } | ConvertTo-Json -Compress }`;
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20000,
+    }).trim();
+    const info = JSON.parse(out);
+    if (info.error) return { ok: false, message: `Volume ${letter}: não encontrado (${info.error}).` };
+    const fs = String(info.fs || '').toUpperCase();
+    if (fs !== 'NTFS') {
+      return { ok: false, message: `O volume ${letter}: é ${fs || 'desconhecido'}. O Merlin Driver exige NTFS.` };
+    }
+    const dt = String(info.dt || '');
+    if (!(dt === 'Fixed' || dt === '2')) {
+      return { ok: false, message: `O volume ${letter}: é ${dt || 'desconhecido'}. Use um disco local fixo.` };
+    }
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, message: `Não foi possível validar o volume ${letter}: ${e.message || e}` };
+  }
+}
+
+export class MerlinCore {
+  readonly db: IndexDb;
+  settings: Settings;
+  api: ApiConfig | null = null;
+  apiError = '';
+  tg: TelegramService | null = null;
+  cf = new CfBridge();
+  loggedIn = false;
+  user: UserInfo | null = null;
+  helperReady = false;
+  helperError = '';
+  syncing = false;
+  syncError = '';
+  private stopping = false;
+  private syncPromise: Promise<void> | null = null;
+  private syncQueued = false;
+  private activeFetches = new Map<number, ActiveFetch>();
+  private needsRecreate = new Set<string>();
+  private emitFn: (evt: CoreEvent) => void = () => undefined;
+  private getWindow: () => BrowserWindow | null = () => null;
+  private stateTimer: NodeJS.Timeout | null = null;
+
+  // auth
+  private authAbort: AbortController | null = null;
+  private authFlow: 'qr' | 'phone' | 'none' = 'none';
+  private pendingPwResolve: ((pwd: string) => void) | null = null;
+  private auth: AuthSnapshot = {
+    qrUrl: null,
+    qrDataUrl: null,
+    qrExpires: 0,
+    qrActive: false,
+    waitingPassword: false,
+    passwordHint: '',
+    passwordScope: '',
+    waitingCode: false,
+    codeViaApp: false,
+    phone: '',
+  };
+
+  // importacao
+  private uploading = false;
+  private upload: UploadSnapshot | null = null;
+  // atualizacoes (instalador publicado no proprio canal)
+  private updateRun: { phase: UpdatePhase; done: number; total: number; error: string; version: string } = {
+    phase: 'idle', done: 0, total: 0, error: '', version: '',
+  };
+  private installKindCache: InstallerKind | null | undefined = undefined;
+  // modo de desenvolvimento (MERLIN_DEV_MOCK=1): testa UI/placeholders sem Telegram
+  private devMock = process.env.MERLIN_DEV_MOCK === '1';
+
+  // fila de hidratacao (manter neste dispositivo)
+  private hydrateQueue: string[] = [];
+  private hydrateActive = 0;
+  // unidade virtual no Explorer e sincronizacao periodica (arquivos enviados pelo Telegram)
+  private driveInfo: VirtualDriveInfo | null = null;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private indexRecordMsgs = new Map<string, number>(); // fileId -> msgId do registro k:"m" no canal de indice
+  private manifestMsgId = 0;
+  private indexLookupDone = false; // ja procurou canal de indice existente nesta sessao
+  private mainDocsCache = new Map<number, HistoryPartDoc>();
+  private indexDocsCache = new Map<number, HistoryPartDoc>();
+  // observador da pasta local: arquivos/pastas criados pelo Explorer sobem automaticamente
+  private localWatchTimer: NodeJS.Timeout | null = null;
+  private localFsWatcher: FSWatcher | null = null;
+  private localFsDebounce: NodeJS.Timeout | null = null;
+  private localScanning = false;
+  private localPending = new Map<string, { size: number; mtimeMs: number; since: number }>();
+  private localFailedUntil = new Map<string, number>();
+  private localDone = new Map<string, string>(); // diskRel lower -> "size:mtime" ja enviado
+  private webPanel: WebPanel | null = null;
+  private lastLocalDirsSig = '';
+
+  constructor() {
+    this.settings = loadSettings();
+    this.db = new IndexDb(join(userDataDir(), 'index.db'));
+    try {
+      this.api = loadApiConfig();
+    } catch (e: any) {
+      this.apiError = String(e.message || e);
+    }
+    this.wireCf();
+    this.webPanel = new WebPanel({
+      version: app.getVersion(),
+      logoPath: join(__dirname, 'renderer', 'logo-mark.png'),
+      listFiles: () => this.webListFiles(),
+      streamRange: (id, start, end, onChunk) => this.webStreamRange(id, start, end, onChunk),
+      rename: (rel, newName) => this.renameFile(rel, newName),
+      trash: (rel) => this.trashFile(rel),
+      restore: (rel) => this.restoreFile(rel),
+      deletePermanent: (rel) => this.deleteFilePermanent(rel),
+    });
+  }
+
+  setEmitter(fn: (evt: CoreEvent) => void): void {
+    this.emitFn = fn;
+  }
+
+  setWindowGetter(fn: () => BrowserWindow | null): void {
+    this.getWindow = fn;
+  }
+
+  private emit(evt: CoreEvent): void {
+    try {
+      this.emitFn(evt);
+    } catch {
+      // janela fechando
+    }
+  }
+
+  private scheduleState(): void {
+    if (this.stateTimer) return;
+    this.stateTimer = setTimeout(() => {
+      this.stateTimer = null;
+      this.emit({ type: 'state' });
+    }, 350);
+  }
+
+  private log(message: string): void {
+    this.emit({ type: 'log', message });
+  }
+
+  // ---------- CfAPI ----------
+  private wireCf(): void {
+    this.cf.on('log', (message: string) => this.log('[cf] ' + message));
+    this.cf.on('fetch', (req: FetchRequest) => {
+      void this.handleFetch(req);
+    });
+    this.cf.on('cancel', (id: number) => {
+      const af = this.activeFetches.get(id);
+      if (af) af.cancelled = true;
+    });
+    this.cf.on('progress', (p: { id: number; done: number }) => {
+      const af = this.activeFetches.get(p.id);
+      if (af) {
+        af.done = Math.max(af.done, p.done);
+        this.scheduleState();
+      }
+    });
+    this.cf.on('fetched', (r: { id: number; status: number }) => {
+      const af = this.activeFetches.get(r.id);
+      if (af) {
+        this.activeFetches.delete(r.id);
+        if (r.status !== 0) this.log(`fetch ${af.rel} terminou com status 0x${(r.status >>> 0).toString(16)}`);
+        this.emit({ type: 'state' });
+      }
+    });
+    this.cf.on('exit', () => {
+      this.helperReady = false;
+      if (!this.stopping) {
+        this.log('Helper CfAPI encerrou inesperadamente.');
+        this.emit({ type: 'state' });
+      }
+    });
+  }
+
+  private async ensureHelper(): Promise<void> {
+    const root = this.settings.rootPath;
+    if (!root) throw new Error('Escolha a pasta do Merlin Driver antes de sincronizar.');
+    if (this.cf.ready && this.cf.root.toLowerCase() === root.toLowerCase()) {
+      this.helperReady = true;
+      return;
+    }
+    this.helperReady = false;
+    this.helperError = '';
+    try {
+      await fsp.mkdir(root, { recursive: true });
+    } catch (e: any) {
+      const msg = `A pasta ${root} não está acessível (${e.code || e.message || e}). Conecte o disco ou escolha outra pasta.`;
+      this.helperError = msg;
+      this.emit({ type: 'state' });
+      throw new Error(msg);
+    }
+    try {
+      await this.cf.start(root);
+      this.helperReady = true;
+      this.helperError = '';
+    } catch (e: any) {
+      this.helperReady = false;
+      this.helperError = String(e.message || e);
+      this.emit({ type: 'state' });
+      throw e;
+    }
+    this.emit({ type: 'state' });
+  }
+
+  private indexRef() {
+    return this.settings.indexChannel;
+  }
+
+  private async getChunkWithRefresh(part: PartRow, offset: number, limit: number): Promise<Buffer> {
+    const loc = {
+      docId: part.docId, accessHash: part.accessHash, fileRef: part.fileRef, dcId: part.dcId,
+      kind: part.kind, thumb: part.thumb,
+    };
+    try {
+      return await this.tg!.getFileChunk(loc, offset, limit);
+    } catch (e: any) {
+      const m = String(e?.errorMessage || e?.message || '');
+      if (/FILE_REFERENCE_(EXPIRED|INVALID)/.test(m)) {
+        if (part.src === 'idx' && !this.settings.indexChannel) throw e;
+        const fresh = await this.tg!.refreshPartLocation(part.msgId, part.src === 'idx' ? this.settings.indexChannel : this.settings.channel);
+        if (fresh) {
+          this.db.updatePartLocation(part.fileId, part.idx, {
+            accessHash: fresh.accessHash, fileRef: fresh.fileRef, docId: fresh.docId, dcId: fresh.dcId,
+            thumb: fresh.thumb ?? '', kind: fresh.kind ?? 'doc',
+          });
+          return await this.tg!.getFileChunk({
+            docId: fresh.docId, accessHash: fresh.accessHash, fileRef: fresh.fileRef, dcId: fresh.dcId,
+            kind: fresh.kind, thumb: fresh.thumb,
+          }, offset, limit);
+        }
+      }
+      throw e;
+    }
+  }
+
+  private async handleFetch(req: FetchRequest): Promise<void> {
+    const rel = normalizeRel(req.rel);
+    const file = this.db.getFileByPath(rel);
+    if (!file) {
+      this.cf.sendFail(req.id, 'Arquivo fora do indice: ' + rel);
+      return;
+    }
+    const af: ActiveFetch = {
+      fid: req.id, rel, fileId: file.id, offset: req.offset, length: req.length,
+      done: 0, total: req.length, cancelled: false,
+    };
+    this.activeFetches.set(req.id, af);
+    this.emit({ type: 'state' });
+    try {
+      await this.streamFileToCf(file, req.offset, req.length, req.id, af);
+      if (!af.cancelled) this.cf.sendEnd(req.id);
+    } catch (e: any) {
+      if (!af.cancelled) {
+        const msg = humanError(e);
+        try {
+          this.cf.sendFail(req.id, msg);
+        } catch {
+          // ignora
+        }
+        this.emit({ type: 'toast', kind: 'error', message: `Falha ao baixar ${rel}: ${msg}` });
+      }
+    }
+  }
+
+  // Gera bytes sinteticos (zeros) para o modo de desenvolvimento, respeitando SEND_CHUNK.
+  private async streamSyntheticZeros(totalSize: number, offset: number, length: number, onChunk: (piece: Buffer) => Promise<boolean>): Promise<void> {
+    let remain = Math.max(0, Math.min(length, totalSize - offset));
+    while (remain > 0) {
+      const n = Math.min(SEND_CHUNK, remain);
+      const goOn = await onChunk(Buffer.alloc(n));
+      if (!goOn) return;
+      remain -= n;
+    }
+  }
+
+  // Le uma faixa [offset, offset+length) do arquivo guardado no Telegram, entregando pedacos de ate SEND_CHUNK.
+  // O callback pode devolver false para interromper (cancelamento/erro tratado fora).
+  private async streamFileRange(file: FileRow, offset: number, length: number, onChunk: (piece: Buffer) => Promise<boolean | void> | boolean | void): Promise<void> {
+    if (!this.tg) throw new Error('Telegram desconectado.');
+    const parts = this.db.getParts(file.id);
+    const needStart = offset;
+    const needEnd = offset + length;
+    let filePos = 0;
+    for (const part of parts) {
+      const pStart = filePos;
+      const pEnd = filePos + part.size;
+      filePos = pEnd;
+      const s = Math.max(needStart, pStart);
+      const e = Math.min(needEnd, pEnd);
+      if (s >= e) continue;
+      let local = s - pStart;
+      let remain = e - s;
+      while (remain > 0) {
+        const aligned = local - (local % WINDOW);
+        const chunk = await this.getChunkWithRefresh(part, aligned, WINDOW);
+        const inChunk = local - aligned;
+        const avail = Math.min(chunk.length - inChunk, remain);
+        if (avail <= 0) throw new Error('resposta vazia do Telegram');
+        const slice = chunk.subarray(inChunk, inChunk + avail);
+        for (let o = 0; o < slice.length; o += SEND_CHUNK) {
+          const piece = slice.subarray(o, Math.min(slice.length, o + SEND_CHUNK));
+          const goOn = await onChunk(piece);
+          if (goOn === false) return;
+        }
+        local += avail;
+        remain -= avail;
+      }
+    }
+  }
+
+  private async streamFileToCf(file: FileRow, offset: number, length: number, fid: number, af: ActiveFetch): Promise<void> {
+    const push = async (piece: Buffer): Promise<boolean> => {
+      if (af.cancelled) return false;
+      await this.cf.sendData(fid, piece);
+      af.done += piece.length;
+      this.scheduleState();
+      return true;
+    };
+    if (this.devMock) {
+      // Conteudo sintetico (zeros) para testar o fluxo CfAPI sem Telegram.
+      await this.streamSyntheticZeros(file.size, offset, length, push);
+      return;
+    }
+    await this.streamFileRange(file, offset, length, push);
+  }
+
+  // ---------- boot / sessao ----------
+  async init(): Promise<void> {
+    if (this.devMock) {
+      await this.devInit();
+      return;
+    }
+    if (this.settings.rootPath) {
+      void this.mountVirtualDrive();
+      this.startLocalWatcher();
+    }
+    if (!this.api) return;
+    const session = loadSession();
+    if (!session) return;
+    const tg = new TelegramService(this.api.api_id, this.api.api_hash, session);
+    try {
+      const ok = await tg.isAuthorized();
+      if (ok) {
+        this.tg = tg;
+        this.loggedIn = true;
+        this.user = tg.me;
+        void this.startWebPanelIfEnabled();
+        this.emit({ type: 'state' });
+        void this.startServices();
+      } else {
+        await tg.disconnect();
+      }
+    } catch (e: any) {
+      this.log('Sessao salva invalida: ' + humanError(e));
+      await tg.disconnect().catch(() => undefined);
+    }
+  }
+
+  private async devInit(): Promise<void> {
+    this.loggedIn = true;
+    void this.startWebPanelIfEnabled();
+    this.user = { id: '0', firstName: 'Dev', lastName: 'Mock', username: 'dev' };
+    if (!this.settings.channel) {
+      this.settings.channel = { id: '0', accessHash: '0', title: 'Merlin Driver (dev)' };
+      saveSettings(this.settings);
+    }
+    if (!this.settings.rootPath) {
+      const root = process.env.MERLIN_DEV_ROOT || join(app.getPath('temp'), 'merlin-dev-root');
+      await fsp.mkdir(root, { recursive: true }).catch(() => undefined);
+      this.settings.rootPath = root;
+      saveSettings(this.settings);
+    }
+    this.driveInfo = inspectVirtualDrive(this.settings.rootPath || '');
+    if (process.env.MERLIN_DEV_SEED === '1') {
+      const now = Math.floor(Date.now() / 1000);
+      const files = [
+        { id: 'dev0000000000001', path: 'Documentos/relatorio-2026.pdf', size: 5 * 1024 * 1024, mtime: now - 3600 },
+        { id: 'dev0000000000002', path: 'Documentos/roteiro.docx', size: 300000, mtime: now - 7200 },
+        { id: 'dev0000000000003', path: 'Fotos/foto-ferias.png', size: 2 * 1024 * 1024, mtime: now - 86400 },
+        { id: 'dev0000000000004', path: 'Fotos/praia.jpg', size: 1500000, mtime: now - 90000 },
+        { id: 'dev0000000000005', path: 'Compactados/backup.zip', size: 64 * 1024 * 1024, mtime: now - 200000 },
+        { id: 'dev0000000000006', path: 'Músicas/faixa-01.mp3', size: 3 * 1024 * 1024, mtime: now - 150000 },
+        { id: 'dev0000000000007', path: 'Vídeos/ferias-2026.mp4', size: 8 * 1024 * 1024, mtime: now - 250000 },
+        { id: 'dev0000000000008', path: 'Aplicativos/app-antigo.exe', size: 1024 * 1024, mtime: now - 300000 },
+        { id: 'dev0000000000009', path: 'Músicas/CUMBIA/faixa-02.mp3', size: 2 * 1024 * 1024, mtime: now - 310000 },
+      ];
+      files.forEach((s, i) => {
+        if (this.db.getFileByPath(s.path)) return;
+        const msgId = 1000 + i;
+        this.db.upsertPart({ fileId: s.id, idx: 0, size: s.size, sha256: '0'.repeat(64), msgId, docId: '1', accessHash: '1', fileRef: '', dcId: 2, kind: 'doc', thumb: '', src: 'main' });
+        this.db.upsertHead({ ...s, sha256: '0'.repeat(64), parts: 1, headMsgId: 0 });
+      });
+      const updMode = process.env.MERLIN_DEV_UPDATE || '';
+      if (updMode === '1' || updMode === 'bad') {
+        // manifesto falso: '1' tem SHA-256 valido para bytes zero; 'bad' forca erro de integridade
+        const fakeSize = 300000;
+        const zeroSha = createHash('sha256').update(Buffer.alloc(fakeSize)).digest('hex');
+        const manifest = {
+          v: 1, k: 'u', app: 'windows', ver: '9.9.9', at: now, notes: '',
+          files: [{ kind: 'nsis', fid: 'd0d0d0d0d0d0d0d0', name: 'MerlinDriver-Setup-9.9.9.exe', size: fakeSize, sha256: updMode === 'bad' ? '0'.repeat(64) : zeroSha }],
+        };
+        this.db.setMeta('updateManifest', JSON.stringify(manifest));
+      }
+      this.db.setMeta('layout', '2');
+    }
+    this.emit({ type: 'state' });
+    void this.syncNow();
+  }
+
+  private resetAuthSnapshot(): void {
+    this.auth = {
+      qrUrl: null, qrDataUrl: null, qrExpires: 0, qrActive: false, waitingPassword: false,
+      passwordHint: '', passwordScope: '', waitingCode: false, codeViaApp: false, phone: '',
+    };
+  }
+
+  private async finishLogin(user: UserInfo): Promise<void> {
+    if (!this.tg) return;
+    try {
+      saveSession(this.tg.sessionString);
+    } catch (e: any) {
+      // sem o cofre do Windows a sessao vale so ate fechar o app
+      this.log('Aviso ao salvar sessao: ' + String(e?.message || e));
+      this.emit({ type: 'toast', kind: 'error', message: 'Login ok, mas a sessão não pôde ser guardada no cofre do Windows. Você terá que entrar de novo ao reabrir.' });
+    }
+    this.loggedIn = true;
+    this.user = user;
+    void this.startWebPanelIfEnabled();
+    this.resetAuthSnapshot();
+    this.emit({ type: 'auth:success', user });
+    this.emit({ type: 'state' });
+    void this.startServices();
+  }
+
+  private ensurePollTimer(): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      if (this.loggedIn && !this.syncing && !this.stopping && this.settings.rootPath) void this.syncNow();
+    }, 15000);
+  }
+
+  async startServices(): Promise<void> {
+    if (!this.loggedIn || !this.tg) return;
+    this.ensurePollTimer();
+    if (!this.settings.rootPath) {
+      this.emit({ type: 'state' });
+      return;
+    }
+    if (!this.driveInfo?.mounted) void this.mountVirtualDrive();
+    this.startLocalWatcher();
+    await this.syncNow();
+    void this.scanLocalChanges();
+  }
+
+  // ---------- auth: QR ----------
+  async startQr(): Promise<void> {
+    if (!this.api) throw new Error(this.apiError || 'config ausente');
+    if (this.loggedIn) return;
+    if (this.authAbort) this.authAbort.abort();
+    const fresh = new TelegramService(this.api.api_id, this.api.api_hash, '');
+    this.tg = fresh;
+    const ac = new AbortController();
+    this.authAbort = ac;
+    this.authFlow = 'qr';
+    this.resetAuthSnapshot();
+    this.auth.qrActive = true;
+    this.auth.qrUrl = null;
+    this.emit({ type: 'auth:status', phase: 'qr', message: 'Gerando QR Code…' });
+    this.emit({ type: 'state' });
+    try {
+      const user = await fresh.loginQr({
+        onQr: (url, expires) => {
+          if (ac.signal.aborted) return;
+          void QRCode.toDataURL(url, {
+            width: 480,
+            margin: 0,
+            errorCorrectionLevel: 'M',
+            color: { dark: '#081120', light: '#f4f8ff' },
+          })
+            .then((dataUrl: string) => {
+              if (ac.signal.aborted) return;
+              this.auth.qrUrl = url;
+              this.auth.qrDataUrl = dataUrl;
+              this.auth.qrExpires = expires;
+              this.auth.qrActive = true;
+              this.emit({ type: 'auth:qr', url, expires, dataUrl });
+            })
+            .catch((e: any) => this.log('QR: ' + String(e?.message || e)));
+        },
+        onPassword: () => {
+          if (this.authAbort !== ac) return Promise.resolve('');
+          return new Promise<string>((resolvePw) => {
+            this.auth.waitingPassword = true;
+            this.auth.passwordScope = 'qr';
+            this.auth.passwordHint = '';
+            this.pendingPwResolve = (pwd: string) => {
+              this.pendingPwResolve = null;
+              this.auth.waitingPassword = false;
+              resolvePw(pwd);
+            };
+            this.emit({ type: 'auth:password-required', hint: '', scope: 'qr' });
+            this.emit({ type: 'state' });
+          });
+        },
+        onPasswordError: (message) => {
+          if (this.authAbort !== ac) return;
+          this.auth.waitingPassword = false;
+          this.emit({ type: 'auth:error', message, scope: 'qr-password' });
+          this.emit({ type: 'state' });
+        },
+        onError: (message) => {
+          // retorno true encerra o loop interno do teleproto; um fluxo antigo precisa morrer calado
+          if (this.authAbort !== ac) return true;
+          this.emit({ type: 'auth:error', message, scope: 'qr' });
+          return ac.signal.aborted;
+        },
+        abortSignal: ac.signal,
+      });
+      if (ac.signal.aborted) return;
+      this.authAbort = null;
+      this.authFlow = 'none';
+      await this.finishLogin(user);
+    } catch (e: any) {
+      // Um fluxo antigo cancelado nao pode mexer no estado de um fluxo novo.
+      if (this.authAbort !== ac) return;
+      if (ac.signal.aborted || e?.name === 'AbortError' || String(e?.message) === 'AUTH_USER_CANCEL') {
+        this.authAbort = null;
+        this.authFlow = 'none';
+        this.resetAuthSnapshot();
+        this.emit({ type: 'auth:status', phase: 'idle', message: '' });
+        this.emit({ type: 'state' });
+        return;
+      }
+      this.auth.qrActive = false;
+      this.auth.waitingPassword = false;
+      this.authAbort = null;
+      this.authFlow = 'none';
+      this.emit({ type: 'auth:error', message: humanError(e), scope: 'qr' });
+      this.emit({ type: 'auth:status', phase: 'idle', message: '' });
+      this.emit({ type: 'state' });
+    }
+  }
+
+  cancelQr(): void {
+    if (this.authAbort) {
+      this.authAbort.abort();
+      this.authAbort = null;
+    }
+    if (this.pendingPwResolve) {
+      const r = this.pendingPwResolve;
+      this.pendingPwResolve = null;
+      r('');
+    }
+  }
+
+  // ---------- auth: telefone + codigo ----------
+  async sendLoginCode(phoneRaw: string): Promise<{ isCodeViaApp: boolean }> {
+    if (!this.api) throw new Error(this.apiError || 'config ausente');
+    if (!this.tg || this.authFlow !== 'phone' || !this.authAbort) {
+      if (this.authAbort) this.authAbort.abort();
+      this.tg = new TelegramService(this.api.api_id, this.api.api_hash, '');
+    }
+    this.authAbort = new AbortController();
+    this.authFlow = 'phone';
+    this.resetAuthSnapshot();
+    const phone = String(phoneRaw || '').replace(/[\s()-]/g, '');
+    if (!/^\+?\d{6,15}$/.test(phone)) throw new Error('Número inválido. Use o formato +55DDNNNNNNNNN.');
+    let res: { isCodeViaApp: boolean };
+    try {
+      res = await this.tg!.sendLoginCode(phone);
+    } catch (e: any) {
+      throw new Error(humanError(e));
+    }
+    this.auth.phone = phone;
+    this.auth.waitingCode = true;
+    this.auth.codeViaApp = res.isCodeViaApp;
+    this.emit({ type: 'auth:code-required', viaApp: res.isCodeViaApp });
+    this.emit({ type: 'state' });
+    return res;
+  }
+
+  async submitLoginCode(codeRaw: string): Promise<{ needPassword: boolean }> {
+    if (!this.tg || this.authFlow !== 'phone') throw new Error('Peça um código primeiro.');
+    const code = String(codeRaw || '').trim();
+    if (!code) throw new Error('Digite o código.');
+    let res: { done: boolean; user?: UserInfo; needPassword?: boolean; hint?: string };
+    try {
+      res = await this.tg.submitLoginCode(code);
+    } catch (e: any) {
+      throw new Error(humanError(e));
+    }
+    if (res.needPassword) {
+      this.auth.waitingCode = false;
+      this.auth.waitingPassword = true;
+      this.auth.passwordScope = 'phone';
+      this.auth.passwordHint = res.hint || '';
+      this.emit({ type: 'auth:password-required', hint: res.hint || '', scope: 'phone' });
+      this.emit({ type: 'state' });
+      return { needPassword: true };
+    }
+    await this.finishLogin(res.user!);
+    this.authFlow = 'none';
+    return { needPassword: false };
+  }
+
+  resetPhoneLogin(): void {
+    if (this.authFlow === 'phone') {
+      if (this.authAbort) this.authAbort.abort();
+      this.authAbort = null;
+      this.authFlow = 'none';
+    }
+    this.resetAuthSnapshot();
+    this.emit({ type: 'auth:reset' });
+    this.emit({ type: 'state' });
+  }
+
+  // Usado tanto pela senha 2FA do login por telefone quanto pelo fluxo QR.
+  async submitPassword(password: string): Promise<void> {
+    const pwd = String(password || '');
+    if (this.pendingPwResolve) {
+      const r = this.pendingPwResolve;
+      this.pendingPwResolve = null;
+      this.auth.waitingPassword = false;
+      this.emit({ type: 'state' });
+      r(pwd);
+      return;
+    }
+    if (!this.tg || !this.auth.waitingPassword || this.auth.passwordScope !== 'phone') {
+      throw new Error('Nenhuma senha está sendo pedida.');
+    }
+    try {
+      const user = await this.tg.submitPassword(pwd);
+      this.authFlow = 'none';
+      this.authAbort = null;
+      await this.finishLogin(user);
+    } catch (e: any) {
+      const msg = humanError(e);
+      this.emit({ type: 'auth:error', message: msg, scope: 'phone-password' });
+      this.emit({ type: 'state' });
+      throw new Error(msg);
+    }
+  }
+
+  async logout(): Promise<void> {
+    await this.webPanel?.stop().catch(() => undefined);
+    this.cancelQr();
+    if (this.authAbort) this.authAbort.abort();
+    this.authAbort = null;
+    this.authFlow = 'none';
+    if (this.tg) {
+      await this.tg.logout().catch(() => undefined);
+      await this.tg.destroy().catch(() => undefined);
+    }
+    this.tg = null;
+    this.loggedIn = false;
+    this.user = null;
+    clearSession();
+    this.settings.channel = null;
+    this.settings.indexChannel = null;
+    saveSettings(this.settings);
+    this.indexLookupDone = false;
+    this.needsRecreate.clear();
+    this.indexRecordMsgs.clear();
+    this.manifestMsgId = 0;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.db.clearIndex();
+    this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
+    this.resetAuthSnapshot();
+    this.emit({ type: 'state' });
+  }
+
+  // ---------- unidade virtual (Explorer) ----------
+  private iconPath(): string | undefined {
+    const candidates = [
+      join(process.resourcesPath || '', 'icon.ico'),
+      join(__dirname, '..', 'build', 'icon.ico'),
+    ];
+    return candidates.find((p) => p && existsSync(p));
+  }
+
+  async mountVirtualDrive(oldRoot?: string | null): Promise<VirtualDriveInfo> {
+    const root = this.settings.rootPath;
+    if (!root) {
+      this.driveInfo = null;
+      this.emit({ type: 'state' });
+      return { letter: this.settings.driveLetter || '', root: '', label: 'Merlin Driver', mounted: false, persistent: false };
+    }
+    if (this.devMock) {
+      this.driveInfo = inspectVirtualDrive(root, this.settings.driveLetter || '');
+      this.emit({ type: 'state' });
+      return this.driveInfo;
+    }
+    // Primeira letra livre; a letra salva e reusada enquanto estiver livre. Se estiver
+    // ocupada, ensureVirtualDrive escolhe outra livre e atualizamos a persistencia aqui.
+    const info = ensureVirtualDrive(root, { oldRoot: oldRoot || undefined, preferred: this.settings.driveLetter || undefined, iconPath: this.iconPath() });
+    this.driveInfo = info;
+    if (info.mounted && info.letter && this.settings.driveLetter !== info.letter) {
+      this.settings.driveLetter = info.letter;
+      saveSettings(this.settings);
+    }
+    if (info.mounted) this.log(`Unidade virtual ${info.letter}: apontando para ${root}`);
+    else if (info.error) this.log('Unidade virtual: ' + info.error);
+    this.emit({ type: 'state' });
+    return info;
+  }
+
+  async openVirtualDrive(): Promise<{ ok: boolean; message?: string }> {
+    if (!this.driveInfo?.mounted || !this.driveInfo.root) {
+      await this.mountVirtualDrive();
+    }
+    const root = this.driveInfo?.root;
+    if (!root) return { ok: false, message: this.driveInfo?.error || 'Unidade virtual não está montada.' };
+    const err = await shell.openPath(root);
+    if (err) return { ok: false, message: err };
+    return { ok: true };
+  }
+
+  // ---------- pasta raiz ----------
+  async chooseRootFolder(): Promise<{ ok: boolean; message?: string; rootPath?: string }> {
+    const home = app.getPath('home');
+    const suggested = join(home, 'Merlin Driver');
+    let defaultPath = this.settings.rootPath || suggested;
+    if (!existsSync(defaultPath)) defaultPath = existsSync(suggested) ? suggested : home;
+    const win = this.getWindow();
+    const res = await dialog.showOpenDialog(win || undefined!, {
+      title: 'Escolha onde o Merlin Driver vai guardar os arquivos',
+      defaultPath,
+      buttonLabel: 'Usar esta pasta',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return { ok: false, message: 'cancelado' };
+    return this.setRootFolder(res.filePaths[0]);
+  }
+
+  async setRootFolder(dir: string): Promise<{ ok: boolean; message?: string; rootPath?: string }> {
+    const target = resolve(dir);
+    const v = await validateRootFolder(target);
+    if (!v.ok) return { ok: false, message: v.message };
+    try {
+      await fsp.mkdir(target, { recursive: true });
+    } catch (e: any) {
+      return { ok: false, message: 'Não foi possível criar a pasta: ' + (e.message || e) };
+    }
+    const old = this.settings.rootPath;
+    if (old && old.toLowerCase() !== target.toLowerCase()) {
+      try {
+        if (this.cf.ready || this.cf.root) await this.cf.unregister();
+      } catch {
+        // ignora
+      }
+      this.helperReady = false;
+      this.activeFetches.clear();
+    }
+    this.settings.rootPath = target;
+    saveSettings(this.settings);
+    this.localPending.clear();
+    this.localFailedUntil.clear();
+    this.localDone.clear();
+    this.lastLocalDirsSig = '';
+    this.startLocalWatcher();
+    void this.mountVirtualDrive(old);
+    this.emit({ type: 'state' });
+    if (this.loggedIn) void this.syncNow();
+    return { ok: true, rootPath: target };
+  }
+
+  // ---------- sincronizacao de metadados (layout limpo v2) ----------
+  private async ensureChannel(): Promise<void> {
+    if (!this.tg) throw new Error('Telegram desconectado.');
+    if (this.settings.channel) {
+      // renomeia o canal legado "Merlin Drive" para "Merlin Driver" (melhor esforco)
+      if (this.settings.channel.title !== CHANNEL_TITLE) {
+        const renamed = await this.tg.renameChannel(this.settings.channel, CHANNEL_TITLE);
+        if (renamed.title !== this.settings.channel.title) {
+          this.settings.channel = renamed;
+          saveSettings(this.settings);
+        }
+      }
+      this.tg.setChannel(this.settings.channel);
+      return;
+    }
+    const ref = await this.tg.findOrCreateChannel();
+    const renamed = await this.tg.renameChannel(ref, CHANNEL_TITLE);
+    this.settings.channel = renamed;
+    saveSettings(this.settings);
+    this.tg.setChannel(renamed);
+    // canal novo/redescoberto: o indice local pode estar vazio ou de outra conta; rele o historico do zero
+    this.db.setMeta('cursor', '0');
+    this.emit({ type: 'state' });
+  }
+
+  private async ensureIndexChannel(create: boolean): Promise<{ id: string; accessHash: string; title: string } | null> {
+    if (!this.tg) throw new Error('Telegram desconectado.');
+    if (this.settings.indexChannel) return this.settings.indexChannel;
+    // com create=false apenas procura um canal de indice existente (nao cria vazio em contas novas)
+    const ref = await this.tg.findOrCreateIndexChannel(create);
+    if (!ref) return null;
+    this.settings.indexChannel = ref;
+    saveSettings(this.settings);
+    this.emit({ type: 'state' });
+    return ref;
+  }
+
+  // Limpa as legendas JSON e as mensagens de cabecalho da v1.1 no canal principal, remove os
+  // placeholders antigos (ex.: CUMBIA) e recria tudo no layout <Categoria>/<arquivo>.
+  // Idempotente: so marca layout=2 depois de limpar o canal e o indice local.
+  private async migrateLegacyLayout(): Promise<void> {
+    if (!this.tg) return;
+    if (this.db.getMeta('layout') === '2') return;
+    this.log('Organizando o canal: removendo legendas técnicas e separando arquivos por tipo…');
+    const msgs = await this.tg.fetchHistory(0);
+    const pathById = new Map<string, string>();
+    const legacyHeads = new Map<string, { path: string; size: number; sha: string; mtime: number; n: number }>();
+    const legacyParts = new Map<string, Array<{ msgId: number; idx: number; size: number }>>();
+    for (const m of msgs) {
+      const meta = parseLegacyMeta(m.text);
+      if (meta?.kind === 'head') {
+        const id = String(meta.obj.id || '');
+        const rel = normalizeRel(String(meta.obj.p || ''));
+        pathById.set(id, rel);
+        legacyHeads.set(id, {
+          path: rel,
+          size: Number(meta.obj.s || 0),
+          sha: String(meta.obj.h || ''),
+          mtime: Number(meta.obj.m || 0),
+          n: Number(meta.obj.n || 1),
+        });
+      }
+    }
+    const deleteIds: number[] = [];
+    const captionIds: number[] = [];
+    let hadLegacyManifest = false;
+    for (const m of msgs) {
+      const meta = parseLegacyMeta(m.text);
+      if (!meta) continue;
+      if (meta.kind === 'head' || meta.kind === 'manifest') {
+        deleteIds.push(m.id);
+        if (meta.kind === 'manifest') hadLegacyManifest = true;
+        continue;
+      }
+      if (meta.kind === 'part' && m.doc) {
+        const fid = String(meta.obj.id || '');
+        const oldPath = pathById.get(fid) || '';
+        if (oldPath && isInternalPath(oldPath)) {
+          // instalador de atualizacao antigo: sai do canal junto com o cabecalho JSON
+          deleteIds.push(m.id);
+        } else {
+          captionIds.push(m.id);
+          const arr = legacyParts.get(fid) || [];
+          arr.push({ msgId: m.id, idx: Number(meta.obj.i || 0), size: Number(meta.obj.s || m.doc.size || 0) });
+          legacyParts.set(fid, arr);
+        }
+      }
+    }
+    // arquivos multiparte antigos: preserva os vinculos entre as partes num registro no canal de indice
+    // ANTES de apagar cabecalhos/legendas; se falhar, a migracao aborta e tenta de novo na proxima sync.
+    this.indexRecordMsgs.clear();
+    this.mainDocsCache.clear();
+    this.indexDocsCache.clear();
+    let idxRef: { id: string; accessHash: string; title: string } | null = null;
+    for (const [fid, head] of legacyHeads) {
+      if (!(head.n > 1) || !head.path || isInternalPath(head.path)) continue;
+      const parts = (legacyParts.get(fid) || []).filter((p) => p.msgId > 0 && p.size > 0).sort((a, b) => a.idx - b.idx);
+      if (parts.length !== head.n) continue;
+      const total = parts.reduce((a, p) => a + p.size, 0);
+      if (head.size > 0 && total !== head.size) continue;
+      const rel = categoryPathForFile(basename(head.path));
+      if (!idxRef) idxRef = await this.ensureIndexChannel(true);
+      if (!idxRef) throw new Error('Não foi possível preparar o canal de índice para preservar arquivos multiparte.');
+      const rec = makeFileMetaRecord({
+        id: fid, path: rel, size: head.size || total, sha256: head.sha, mtime: head.mtime,
+        channel: 'main', parts: parts.map((p) => ({ msgId: p.msgId, size: p.size })),
+      });
+      const text = JSON.stringify(rec);
+      if (text.length > 4096) continue;
+      const recMsgId = await this.tg.sendText(text, idxRef);
+      this.indexRecordMsgs.set(fid, recMsgId);
+    }
+    if (deleteIds.length) await this.tg.deleteMessages(deleteIds);
+    if (hadLegacyManifest) {
+      this.log('Manifesto de atualização antigo removido do canal; publique a atualização novamente se precisar.');
+    }
+    let captionFailures = 0;
+    for (const id of captionIds) {
+      try {
+        await this.tg.editMessageCaption(id, '');
+      } catch (e: any) {
+        captionFailures++;
+        this.log(`Não foi possível limpar a legenda da mensagem ${id}: ${humanError(e)}`);
+      }
+    }
+    if (captionFailures > 0) {
+      throw new Error(`Não foi possível limpar ${captionFailures} legenda(s) antigas; a organização será retomada na próxima sincronização.`);
+    }
+    // remove os placeholders antigos que mudarao de caminho e preserva os pinos pelo nome do arquivo
+    const oldFiles = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path));
+    const oldPaths = new Set<string>(oldFiles.map((f) => f.path));
+    for (const [, h] of legacyHeads) {
+      if (h.path && !isInternalPath(h.path)) oldPaths.add(h.path);
+    }
+    const mappedPinned = new Set<string>();
+    for (const p of this.settings.pinned) {
+      mappedPinned.add(categoryPathForFile(basename(p)));
+    }
+    for (const oldPath of oldPaths) {
+      const newRel = categoryPathForFile(basename(oldPath));
+      if (newRel === oldPath) continue;
+      try {
+        await this.cf.remove(oldPath);
+      } catch {
+        // placeholder pode nao existir
+      }
+    }
+    const oldDirs = new Set<string>();
+    for (const oldPath of oldPaths) {
+      const segs = oldPath.split('/');
+      segs.pop();
+      let acc = '';
+      for (const s of segs) {
+        acc = acc ? acc + '/' + s : s;
+        oldDirs.add(acc);
+      }
+    }
+    const sortedDirs = Array.from(oldDirs).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
+    for (const d of sortedDirs) {
+      if (d.split('/').length === 1 && isCategoryName(d)) continue;
+      try {
+        await this.cf.remove(d);
+      } catch {
+        // diretorio pode conter arquivos nao gerenciados ou nao existir
+      }
+    }
+    this.db.clearIndex();
+    this.needsRecreate.clear();
+    this.settings.pinned = Array.from(mappedPinned);
+    this.settings.disabledFolders = this.settings.disabledFolders.filter((d) => isCategoryName(d));
+    saveSettings(this.settings);
+    this.db.setMeta('layout', '2');
+    this.log('Canal limpo e arquivos reorganizados por tipo.');
+  }
+
+  // Le as novidades do canal de indice: manifesto de atualizacao, registros multiparte e docs.
+  private async readIndexChanges(): Promise<{ records: FileMetaRecord[]; ops: Array<{ kind: 'rename' | 'delete'; id: string; path?: string }>; skipMainPartIds: Set<number>; prevCursor: number; maxId: number }> {
+    const empty = { records: [] as FileMetaRecord[], ops: [] as Array<{ kind: 'rename' | 'delete'; id: string; path?: string }>, skipMainPartIds: new Set<number>(), prevCursor: 0, maxId: 0 };
+    if (!this.tg || !this.settings.indexChannel) return empty;
+    const prevCursor = Number(this.db.getMeta('idxCursor') || '0') || 0;
+    let msgs: HistoryMessage[];
+    try {
+      msgs = await this.tg.fetchHistory(prevCursor, this.settings.indexChannel);
+    } catch (e: any) {
+      const m = String(e?.errorMessage || e?.message || '');
+      if (/CHANNEL_INVALID|CHANNEL_PRIVATE/.test(m)) {
+        this.log('Canal de índice inválido; ele será recriado quando necessário.');
+        this.settings.indexChannel = null;
+        saveSettings(this.settings);
+        return empty;
+      }
+      throw e;
+    }
+    if (!msgs.length) return empty;
+    const skipMainPartIds = new Set<number>();
+    const records: FileMetaRecord[] = [];
+    const ops: Array<{ kind: 'rename' | 'delete'; id: string; path?: string }> = [];
+    for (const m of msgs) {
+      if (m.doc) this.indexDocsCache.set(m.id, m.doc);
+      const text = (m.text || '').trim();
+      if (!text || text[0] !== '{') continue;
+      let obj: any;
+      try {
+        obj = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (!obj) continue;
+      if (obj.k === 'u') {
+        const manifest = parseUpdateManifest(obj);
+        if (manifest) {
+          this.db.setMeta('updateManifest', JSON.stringify(manifest));
+          this.db.setMeta('manifestMsgId', String(m.id));
+          this.manifestMsgId = m.id;
+          this.log(`Atualização publicada no canal: v${manifest.ver}`);
+        }
+      } else if (obj.k === 'r' && obj.v === 2 && typeof obj.id === 'string' && typeof obj.p === 'string') {
+        // renomeacao/lixeira/restauracao logica persistida no canal de indice
+        ops.push({ kind: 'rename', id: obj.id, path: normalizeRel(obj.p) });
+      } else if (obj.k === 'd' && obj.v === 2 && typeof obj.id === 'string') {
+        // lapide de exclusao definitiva (impede ressurreicao na reconstrucao do indice)
+        ops.push({ kind: 'delete', id: obj.id });
+      } else if (obj.k === 'm') {
+        const rec = parseFileMetaRecord(obj);
+        if (rec) {
+          records.push(rec);
+          this.indexRecordMsgs.set(rec.id, m.id);
+          if (rec.ch === 'main') for (const [msgId] of rec.d) skipMainPartIds.add(msgId);
+        }
+      }
+    }
+    return { records, ops, skipMainPartIds, prevCursor, maxId: msgs[msgs.length - 1].id };
+  }
+
+  private async applyFileRecords(records: FileMetaRecord[]): Promise<void> {
+    if (!this.tg || !records.length) return;
+    for (const rec of records) {
+      const rel = normalizeRel(rec.p);
+      if (!rel) continue;
+      const partIds = rec.d.map((x) => x[0]);
+      // registro posterior a partes que ja tinham virado arquivos avulsos: remove os avulsos
+      const partSet = new Set(partIds);
+      for (const f of this.db.listCompleteFiles()) {
+        if (f.id === rec.id) continue;
+        const ps = this.db.getParts(f.id);
+        if (ps.length === 1 && ps[0].src === 'main' && partSet.has(ps[0].msgId)) this.db.removeFile(f.id);
+      }
+      const locs = new Map<number, HistoryPartDoc>();
+      const cache = rec.ch === 'idx' ? this.indexDocsCache : this.mainDocsCache;
+      for (const id of partIds) {
+        const loc = cache.get(id);
+        if (loc) locs.set(id, loc);
+      }
+      const missing = partIds.filter((id) => !locs.has(id));
+      if (missing.length) {
+        const target = rec.ch === 'idx' ? this.settings.indexChannel : this.settings.channel;
+        const fetched = await this.tg.getMessagesHistory(missing, target);
+        for (const m of fetched) {
+          if (!m.doc) continue;
+          locs.set(m.id, m.doc);
+          if (rec.ch === 'idx') this.indexDocsCache.set(m.id, m.doc);
+          else this.mainDocsCache.set(m.id, m.doc);
+        }
+      }
+      if (locs.size !== partIds.length) {
+        this.log(`Registro ${rec.id}: partes ausentes no canal (${locs.size}/${partIds.length}); ignorado.`);
+        continue;
+      }
+      const existing = this.db.getFileById(rec.id);
+      if (existing) this.db.removeFile(rec.id);
+      let idx = 0;
+      for (const [msgId, size] of rec.d) {
+        const loc = locs.get(msgId)!;
+        this.db.upsertPart({
+          fileId: rec.id, idx, size, sha256: rec.h || '', msgId,
+          docId: loc.docId, accessHash: loc.accessHash, fileRef: loc.fileRef, dcId: loc.dcId,
+          kind: loc.kind || 'doc', thumb: loc.thumb || '', src: rec.ch,
+        });
+        idx++;
+      }
+      const res = this.db.upsertHead({
+        id: rec.id, path: rel, size: rec.s, sha256: rec.h || '', mtime: rec.m || Math.floor(Date.now() / 1000),
+        parts: rec.d.length, headMsgId: 0,
+      });
+      if (res.oldId) this.needsRecreate.add(rel);
+    }
+  }
+
+  // Indexa qualquer documento ou foto presente no canal principal (inclusive enviados pelo
+  // Telegram oficial): o caminho sai do nome do arquivo e do tipo (Categoria/nome).
+  private processMainHistory(msgs: HistoryMessage[], skipPartIds: Set<number>): void {
+    for (const m of msgs) {
+      if (!m.doc) continue;
+      this.mainDocsCache.set(m.id, m.doc);
+      if (skipPartIds.has(m.id)) continue;
+      // ja indexado (ex.: arquivo importado pelo app e ainda nao alcancado pelo cursor)
+      if (this.db.getPartByMsgId(m.id, 'main')) continue;
+      const doc = m.doc;
+      const fallback = fallbackDocName(m.id, doc.mime || '');
+      const rawName = doc.fileName || fallback;
+      const name = sanitizeFileName(rawName, fallback);
+      const rel = deriveRelPath(name, fallback);
+      const size = Math.max(1, Number(doc.size || 0));
+      const id = `tg-${m.id}-${doc.docId}`;
+      this.db.upsertPart({
+        fileId: id, idx: 0, size, sha256: '', msgId: m.id,
+        docId: doc.docId, accessHash: doc.accessHash, fileRef: doc.fileRef, dcId: doc.dcId,
+        kind: doc.kind || 'doc', thumb: doc.thumb || '', src: 'main',
+      });
+      const res = this.db.upsertHead({
+        id, path: rel, size, sha256: '', mtime: m.date || Math.floor(Date.now() / 1000), parts: 1, headMsgId: 0,
+      });
+      if (res.oldId) this.needsRecreate.add(rel);
+    }
+  }
+
+  async syncNow(): Promise<void> {
+    if (!this.loggedIn || (!this.tg && !this.devMock)) return;
+    if (this.syncPromise) {
+      this.syncQueued = true;
+      return this.syncPromise;
+    }
+    this.syncing = true;
+    this.syncError = '';
+    this.emit({ type: 'state' });
+    this.syncPromise = (async () => {
+      try {
+        await this.doSync();
+      } catch (e: any) {
+        this.syncError = humanError(e);
+        this.log('sync: ' + this.syncError);
+      } finally {
+        this.syncing = false;
+        this.syncPromise = null;
+        this.emit({ type: 'state' });
+      }
+    })();
+    await this.syncPromise;
+    // O botao Sincronizar (e o polling de 15s) tambem varrem a pasta local: arquivo novo
+    // colocado pelo Explorer sobe aqui mesmo se o fs.watch nao tiver disparado a tempo.
+    await this.scanLocalChanges();
+    if (this.syncQueued) {
+      this.syncQueued = false;
+      await this.syncNow();
+    }
+  }
+
+  private async doSync(): Promise<void> {
+    if (this.devMock) {
+      await this.ensureHelper();
+      await this.reconcile();
+      return;
+    }
+    if (!this.tg) return;
+    if (!this.settings.rootPath) return;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.ensureChannel();
+        if (!this.settings.indexChannel && !this.indexLookupDone) {
+          this.indexLookupDone = true;
+          await this.ensureIndexChannel(false);
+        }
+        await this.ensureHelper();
+        if (this.db.getMeta('layout') !== '2') await this.migrateLegacyLayout();
+        const idx = await this.readIndexChanges();
+        const cursor = Number(this.db.getMeta('cursor') || '0') || 0;
+        const msgs = await this.tg.fetchHistory(cursor);
+        if (msgs.length) {
+          this.processMainHistory(msgs, idx.skipMainPartIds);
+          const maxId = msgs[msgs.length - 1].id;
+          if (maxId > cursor) this.db.setMeta('cursor', String(maxId));
+        }
+        if (idx.records.length) await this.applyFileRecords(idx.records);
+        for (const op of idx.ops) {
+          if (op.kind === 'delete') {
+            if (this.db.getFileById(op.id)) this.db.removeFile(op.id);
+          } else if (op.path) {
+            const f = this.db.getFileById(op.id);
+            if (f && f.path !== op.path && !this.db.getFileByPath(op.path)) {
+              this.db.renameFile(op.id, op.path);
+              this.needsRecreate.add(op.path);
+            }
+          }
+        }
+        if (idx.maxId > idx.prevCursor) this.db.setMeta('idxCursor', String(idx.maxId));
+        await this.reconcile();
+        return;
+      } catch (e: any) {
+        const m = String(e?.errorMessage || e?.message || '');
+        if (attempt === 0 && /CHANNEL_INVALID|CHANNEL_PRIVATE/.test(m)) {
+          this.log('Canal salvo invalido; procurando/criando canal novamente e reconstruindo o indice.');
+          this.settings.channel = null;
+          saveSettings(this.settings);
+          this.tg.setChannel(null);
+          this.db.clearIndex();
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  async rebuildIndex(): Promise<{ ok: boolean; message?: string }> {
+    if (!this.tg || !this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.' };
+    this.db.clearIndex();
+    this.needsRecreate.clear();
+    this.indexRecordMsgs.clear();
+    this.mainDocsCache.clear();
+    this.indexDocsCache.clear();
+    this.manifestMsgId = 0;
+    await this.syncNow();
+    return { ok: !this.syncError, message: this.syncError || undefined };
+  }
+
+  private isEnabled(rel: string): boolean {
+    const top = topFolderOf(rel);
+    return !top || !this.settings.disabledFolders.includes(top);
+  }
+
+  private async reconcile(): Promise<void> {
+    if (!this.cf.ready || !this.settings.rootPath) return;
+    const root = this.settings.rootPath;
+    // arquivos internos (.updates/...) existem no indice para o atualizador, mas nunca viram placeholders
+    const all = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path));
+
+    // limpa pinos de arquivos que sumiram do indice
+    const present = new Set(all.map((f) => f.path));
+    const beforePin = this.settings.pinned.length;
+    this.settings.pinned = this.settings.pinned.filter((p) => present.has(p));
+    if (this.settings.pinned.length !== beforePin) saveSettings(this.settings);
+
+    // pastas desmarcadas no sync seletivo: remove copia local
+    for (const folder of this.settings.disabledFolders) {
+      const full = safeJoin(root, folder);
+      if (full && existsSync(full)) {
+        await fsp.rm(full, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+
+    const desired = all.filter((f) => this.isEnabled(f.path));
+    const desiredPaths = new Set(desired.map((f) => f.path));
+
+    // arquivos substituidos (mesmo caminho, novo id): recria o placeholder
+    for (const rel of Array.from(this.needsRecreate)) {
+      try {
+        await this.cf.remove(rel);
+      } catch {
+        // ignora
+      }
+      this.needsRecreate.delete(rel);
+    }
+
+    // remove placeholders de arquivos que nao sao mais desejados
+    for (const f of all) {
+      if (desiredPaths.has(f.path)) continue;
+      if (topFolderOf(f.path) && this.settings.disabledFolders.includes(topFolderOf(f.path))) continue;
+      const full = safeJoin(root, f.path);
+      if (full && existsSync(full)) {
+        try {
+          await this.cf.remove(f.path);
+        } catch {
+          await fsp.unlink(full).catch(() => undefined);
+        }
+      }
+    }
+
+    // diretorios necessarios (placeholders de pasta)
+    const dirs = new Set<string>();
+    for (const f of desired) {
+      const segs = f.path.split('/');
+      segs.pop();
+      let acc = '';
+      for (const s of segs) {
+        acc = acc ? acc + '/' + s : s;
+        dirs.add(acc);
+      }
+    }
+    const dirList = Array.from(dirs).sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+    const items: PlaceholderItem[] = [];
+    const now = Math.floor(Date.now() / 1000);
+    for (const d of dirList) {
+      const full = safeJoin(root, d);
+      if (full && !existsSync(full)) items.push({ rel: d, size: 0, isDir: true, mtime: now });
+    }
+
+    // arquivos: cria placeholder se falta ou se o tamanho mudou
+    const toPin: string[] = [];
+    for (const f of desired) {
+      const full = safeJoin(root, f.path);
+      if (!full) continue;
+      let lst: Stats | null = null;
+      try {
+        lst = await fsp.lstat(full);
+      } catch {
+        lst = null;
+      }
+      if (lst && lst.isDirectory()) {
+        await fsp.rm(full, { recursive: true, force: true }).catch(() => undefined);
+        lst = null;
+      }
+      if (lst && !lst.isFile()) lst = null;
+      if (lst && lst.size !== f.size) {
+        try {
+          await this.cf.remove(f.path);
+        } catch {
+          await fsp.unlink(full).catch(() => undefined);
+        }
+        lst = null;
+      }
+      if (!lst) items.push({ rel: f.path, size: f.size, isDir: false, mtime: f.mtime });
+      if (this.settings.pinned.includes(f.path)) toPin.push(f.path);
+    }
+
+    if (items.length) {
+      const res = await this.cf.createItems(items);
+      if (res.failed > 0) {
+        this.log(`Placeholders: ${res.created} criados, ${res.skipped} existentes, ${res.failed} falhas`);
+      }
+    }
+    for (const rel of toPin) {
+      try {
+        await this.cf.setPin(rel, true);
+      } catch {
+        // ignora
+      }
+    }
+  }
+
+  // ---------- observador da pasta local (arquivos/pastas criados pelo Explorer) ----------
+  private stopLocalFsWatcher(): void {
+    if (this.localFsDebounce) {
+      clearTimeout(this.localFsDebounce);
+      this.localFsDebounce = null;
+    }
+    if (this.localFsWatcher) {
+      try {
+        this.localFsWatcher.close();
+      } catch {
+        // ja fechado
+      }
+      this.localFsWatcher = null;
+    }
+  }
+
+  private startLocalWatcher(): void {
+    if (this.devMock) return;
+    if (!this.localWatchTimer) {
+      this.localWatchTimer = setInterval(() => {
+        void this.scanLocalChanges();
+      }, 2500);
+      this.localWatchTimer.unref?.();
+    }
+    // watchdog do sistema de arquivos: reage em ~1s ao que o Explorer cria/renomeia;
+    // o polling de 2,5s cobre eventos perdidos e a espera de estabilizacao de copia.
+    this.stopLocalFsWatcher();
+    const root = this.settings.rootPath;
+    if (root && existsSync(root)) {
+      try {
+        const w = watch(root, { recursive: true }, () => {
+          if (this.localFsDebounce) return;
+          this.localFsDebounce = setTimeout(() => {
+            this.localFsDebounce = null;
+            void this.scanLocalChanges();
+          }, 700);
+          this.localFsDebounce.unref?.();
+        });
+        w.on('error', () => {
+          try {
+            w.close();
+          } catch {
+            // ignora
+          }
+          if (this.localFsWatcher === w) this.localFsWatcher = null;
+        });
+        this.localFsWatcher = w;
+      } catch {
+        this.localFsWatcher = null; // sem fs.watch recursivo: fica so o polling
+      }
+    }
+    void this.scanLocalChanges();
+  }
+
+  private async listTopDiskDirs(root: string): Promise<string[]> {
+    try {
+      const entries = await fsp.readdir(root, { withFileTypes: true });
+      return entries
+        .filter((e) => e.isDirectory() && !isIgnoredLocalDir(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => a.localeCompare(b));
+    } catch {
+      return [];
+    }
+  }
+
+  private async collectDiskFiles(root: string): Promise<Array<{ abs: string; rel: string; size: number; mtimeMs: number }>> {
+    const out: Array<{ abs: string; rel: string; size: number; mtimeMs: number }> = [];
+    const visit = async (dir: string, prefix: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of entries) {
+        if (e.isDirectory()) {
+          if (isIgnoredLocalDir(e.name)) continue;
+          await visit(join(dir, e.name), prefix ? `${prefix}/${e.name}` : e.name);
+        } else if (e.isFile()) {
+          if (isIgnoredLocalName(e.name)) continue;
+          const abs = join(dir, e.name);
+          let st: Stats;
+          try {
+            st = await fsp.lstat(abs);
+          } catch {
+            continue;
+          }
+          if (!st.isFile() || st.isSymbolicLink()) continue;
+          out.push({ abs, rel: prefix ? `${prefix}/${e.name}` : e.name, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      }
+    };
+    await visit(root, '');
+    return out;
+  }
+
+  private uniqueLocalTarget(targetRaw: string, used: Set<string>, dbLower: Set<string>, diskRelLower: string): string {
+    const rel = normalizeRel(targetRaw);
+    const free = (cand: string): boolean => {
+      const low = cand.toLowerCase();
+      if (dbLower.has(low) || used.has(low)) return false;
+      if (low === diskRelLower) return true;
+      const full = safeJoin(this.settings.rootPath || '', cand);
+      return !full || !existsSync(full);
+    };
+    if (free(rel)) return rel;
+    const slash = rel.lastIndexOf('/');
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : '';
+    const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+    const dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    const ext = dot > 0 ? base.slice(dot) : '';
+    for (let n = 2; n < 10000; n++) {
+      const cand = `${dir}${stem} (${n})${ext}`;
+      if (free(cand)) return cand;
+    }
+    return `${dir}${stem} (${Date.now()})${ext}`;
+  }
+
+  private async pruneEmptyLocalDirs(startDir: string, root: string): Promise<void> {
+    const rootRes = resolve(root);
+    let cur = resolve(startDir);
+    const inside = (p: string) => p.toLowerCase() === rootRes.toLowerCase() || p.toLowerCase().startsWith(rootRes.toLowerCase() + sep);
+    while (cur.toLowerCase() !== rootRes.toLowerCase() && inside(cur)) {
+      const parent = dirname(cur);
+      const isTop = parent.toLowerCase() === rootRes.toLowerCase();
+      // nunca apaga uma pasta de categoria (Aplicativos, Fotos...) para nao piscar no Explorer
+      if (isTop && canonicalCategoryName(basename(cur))) break;
+      try {
+        const entries = await fsp.readdir(cur);
+        if (entries.length) break;
+        await fsp.rmdir(cur);
+      } catch {
+        break;
+      }
+      cur = parent;
+    }
+  }
+
+  private async scanLocalChanges(): Promise<void> {
+    if (this.stopping || this.localScanning) return;
+    const root = this.settings.rootPath;
+    if (!root) return;
+    this.localScanning = true;
+    try {
+      // pastas novas no topo (inclusive vazias) aparecem na UI na proxima atualizacao de estado
+      const topDirs = await this.listTopDiskDirs(root);
+      const sig = topDirs.map((d) => d.toLowerCase()).join('|');
+      if (sig !== this.lastLocalDirsSig) {
+        const first = this.lastLocalDirsSig === '';
+        this.lastLocalDirsSig = sig;
+        if (!first || topDirs.length > 0) this.emit({ type: 'state' });
+      }
+      if (this.devMock) return;
+      if (!this.loggedIn || !this.tg || !this.cf.ready || this.uploading || this.syncing) return;
+
+      const allFiles = await this.collectDiskFiles(root);
+      const dbLower = new Set(this.db.listCompleteFiles().map((f) => f.path.toLowerCase()));
+      const now = Date.now();
+      const seen = new Set<string>();
+      const ready: Array<{ abs: string; rel: string; size: number; mtimeMs: number; key: string }> = [];
+      for (const f of allFiles) {
+        const relNorm = normalizeDiskRel(f.rel);
+        const key = relNorm.toLowerCase();
+        seen.add(key);
+        if (dbLower.has(key) || this.localDone.get(key) === `${f.size}:${f.mtimeMs}`) {
+          this.localPending.delete(key);
+          continue;
+        }
+        if (f.size <= 0) {
+          this.localPending.delete(key);
+          continue;
+        }
+        // espera o tamanho/mtime ficarem estaveis (copia ainda em andamento)
+        const prev = this.localPending.get(key);
+        if (!prev || prev.size !== f.size || prev.mtimeMs !== f.mtimeMs) {
+          this.localPending.set(key, { size: f.size, mtimeMs: f.mtimeMs, since: now });
+          continue;
+        }
+        if (now - prev.since < 1500) continue;
+        if ((this.localFailedUntil.get(key) || 0) > now) continue;
+        // placeholder CfAPI fora do indice (ex.: arquivo apagado manualmente) nao e novidade local
+        let isPlaceholder = false;
+        try {
+          const st = await this.cf.stat(relNorm);
+          if (st.exists) isPlaceholder = true;
+        } catch {
+          // se o helper nao responder, trata como arquivo local
+        }
+        if (isPlaceholder) {
+          this.localPending.delete(key);
+          continue;
+        }
+        ready.push({ abs: f.abs, rel: relNorm, size: f.size, mtimeMs: f.mtimeMs, key });
+      }
+      for (const k of Array.from(this.localPending.keys())) if (!seen.has(k)) this.localPending.delete(k);
+      for (const k of Array.from(this.localDone.keys())) if (!seen.has(k)) this.localDone.delete(k);
+      if (!ready.length) return;
+
+      this.emit({
+        type: 'toast',
+        kind: 'info',
+        message:
+          'Enviando para a nuvem do Telegram — depois do envio, apenas a cópia dentro do Merlin Driver é apagada; seu arquivo original fora daqui não é afetado. Dica: use copiar e colar para cá para manter o original (recortar e colar também funciona).',
+      });
+      this.log(
+        'Arquivo(s) do Explorer serão enviados à nuvem do Telegram; apenas a cópia dentro do Merlin Driver será apagada após o envio (copiar e colar mantém o original intacto; recortar e colar também funciona).',
+      );
+      this.uploading = true;
+      this.upload = null;
+      this.emit({ type: 'state' });
+      let imported = 0;
+      const used = new Set<string>();
+      const disableAfter = new Set<string>();
+      try {
+        for (let i = 0; i < ready.length; i++) {
+          const cand = ready[i];
+          try {
+            const stNow = await fsp.lstat(cand.abs).catch(() => null);
+            if (!stNow || !stNow.isFile() || stNow.size !== cand.size) continue;
+            const mapped = mapLocalFilePath(cand.rel);
+            // O envio nao depende do toggle Sincronizada/Desmarcada (ele controla so o espelho
+            // neste PC). A categoria destino e deixada Desmarcada ao fim do lote (disableAfter),
+            // para nao criar placeholder aqui: o arquivo fica so na nuvem do Telegram.
+            const dbNow = new Set(this.db.listCompleteFiles().map((f) => f.path.toLowerCase()));
+            const target = this.uniqueLocalTarget(mapped.target, used, dbNow, cand.key);
+            used.add(target.toLowerCase());
+            // Envia direto do local original (sem renomear antes); o layout do canal e
+            // <Categoria>/<arquivo>. Depois do envio a copia dentro do Merlin e apagada e a
+            // categoria fica Desmarcada neste PC (sem placeholder); fora do Merlin nada muda.
+            await this.importOne(cand.abs, target, i, ready.length, 'import', target);
+            imported++;
+            disableAfter.add(mapped.category);
+            this.localDone.set(cand.key, `${cand.size}:${cand.mtimeMs}`);
+            this.localPending.delete(cand.key);
+            this.localPending.delete(target.toLowerCase());
+            this.localFailedUntil.delete(cand.key);
+            try {
+              await fsp.unlink(cand.abs);
+              await this.pruneEmptyLocalDirs(dirname(cand.abs), root);
+            } catch (e: any) {
+              this.log(`Enviado ${target}, mas não foi possível remover a cópia local ${cand.rel}: ${String(e?.message || e)}`);
+            }
+          } catch (e: any) {
+            const msg = humanError(e);
+            this.localFailedUntil.set(cand.key, Date.now() + 30000);
+            this.emitUpload({ rel: cand.rel, label: cand.rel, purpose: 'import', phase: 'error', done: 0, total: cand.size, index: i, count: ready.length, message: msg });
+            this.log(`Envio automático de ${cand.rel} falhou: ${msg}`);
+          }
+        }
+      } finally {
+        this.uploading = false;
+        this.upload = null;
+        this.emit({ type: 'state' });
+      }
+      if (imported > 0) {
+        // Por padrao, arquivo/pasta enviado pelo Explorer deixa a categoria Desmarcada neste PC:
+        // nada de placeholder local para o que acabou de subir (fica so na nuvem do Telegram).
+        let changed = false;
+        for (const cat of disableAfter) {
+          if (!this.settings.disabledFolders.some((d) => d.toLowerCase() === cat.toLowerCase())) {
+            this.settings.disabledFolders.push(cat);
+            changed = true;
+            this.log(`Pasta ${cat} deixada como Desmarcada neste computador (envio concluído; arquivo só na nuvem).`);
+          }
+        }
+        if (changed) saveSettings(this.settings);
+        this.log(`${imported} arquivo(s) adicionado(s) pelo Explorer enviado(s) ao canal.`);
+        await this.syncNow();
+      }
+    } catch (e: any) {
+      this.log('Observador da pasta local: ' + String(e?.message || e));
+    } finally {
+      this.localScanning = false;
+    }
+  }
+
+  // ---------- acoes nos arquivos ----------
+  private filesUnder(rel: string): FileRow[] {
+    const prefix = normalizeRel(rel) + '/';
+    return this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path) && f.path.startsWith(prefix));
+  }
+
+  private hydratePump(): void {
+    while (this.hydrateActive < 2 && this.hydrateQueue.length) {
+      const rel = this.hydrateQueue.shift()!;
+      this.hydrateActive++;
+      this.cf
+        .hydrate(rel)
+        .catch((e: any) => this.log(`hydrate ${rel}: ${e.message}`))
+        .finally(() => {
+          this.hydrateActive--;
+          this.hydratePump();
+          this.emit({ type: 'state' });
+        });
+    }
+  }
+
+  async pinPath(relRaw: string, pinned: boolean): Promise<{ ok: boolean; message?: string; count?: number }> {
+    if (!this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
+    const rel = normalizeRel(relRaw);
+    const single = this.db.getFileByPath(rel);
+    const targets = single ? [single] : this.filesUnder(rel);
+    if (!targets.length) return { ok: false, message: 'Nada encontrado neste caminho.' };
+    if (pinned) {
+      for (const f of targets) {
+        if (!this.settings.pinned.includes(f.path)) this.settings.pinned.push(f.path);
+      }
+      saveSettings(this.settings);
+      for (const f of targets) {
+        try {
+          await this.cf.setPin(f.path, true);
+        } catch (e: any) {
+          this.log(`pin ${f.path}: ${e.message}`);
+        }
+      }
+      // "manter neste dispositivo" tambem baixa o conteudo (em fila, 2 por vez)
+      const queued = new Set(this.hydrateQueue);
+      for (const f of targets) {
+        if (!queued.has(f.path)) this.hydrateQueue.push(f.path);
+      }
+      this.hydratePump();
+      this.emit({ type: 'state' });
+      return { ok: true, count: targets.length };
+    }
+    const paths = new Set(targets.map((f) => f.path));
+    this.settings.pinned = this.settings.pinned.filter((p) => !paths.has(p));
+    saveSettings(this.settings);
+    for (const f of targets) {
+      try {
+        await this.cf.setPin(f.path, false);
+      } catch (e: any) {
+        this.log(`unpin ${f.path}: ${e.message}`);
+      }
+    }
+    this.emit({ type: 'state' });
+    return { ok: true, count: targets.length };
+  }
+
+  async freeSpace(target: { kind: 'all' | 'file' | 'folder'; rel?: string }): Promise<{ ok: boolean; freed: number; skippedPinned: number; failed: number; message?: string }> {
+    if (!this.cf.ready) return { ok: false, freed: 0, skippedPinned: 0, failed: 0, message: 'O provedor CfAPI não está ativo.' };
+    const all = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path) && this.isEnabled(f.path));
+    let chosen: FileRow[];
+    if (target.kind === 'all') chosen = all;
+    else if (target.kind === 'file') {
+      const rel = normalizeRel(target.rel || '');
+      const f = all.find((x) => x.path === rel);
+      chosen = f ? [f] : [];
+    } else {
+      const prefix = normalizeRel(target.rel || '') + '/';
+      chosen = all.filter((f) => f.path.startsWith(prefix));
+    }
+    let freed = 0;
+    let skippedPinned = 0;
+    let failed = 0;
+    for (const f of chosen) {
+      if (this.settings.pinned.includes(f.path)) {
+        skippedPinned++;
+        continue;
+      }
+      try {
+        const st: PlaceholderStat = await this.cf.stat(f.path);
+        if (!st.exists || st.onDisk === 0) continue;
+        if (st.pinState === 1) {
+          // fixado pelo Explorer ("Sempre manter neste dispositivo") ou pelo app
+          skippedPinned++;
+          continue;
+        }
+        await this.cf.dehydrate(f.path);
+        freed++;
+      } catch (e: any) {
+        failed++;
+        this.log(`liberar ${f.path}: ${e.message}`);
+      }
+    }
+    this.emit({ type: 'state' });
+    return { ok: true, freed, skippedPinned, failed };
+  }
+
+  async openPath(relRaw: string): Promise<{ ok: boolean; message?: string }> {
+    if (!this.settings.rootPath) return { ok: false, message: 'Escolha a pasta do Merlin Driver primeiro.' };
+    if (!this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
+    const rel = normalizeRel(relRaw);
+    const full = safeJoin(this.settings.rootPath, rel);
+    if (!full) return { ok: false, message: 'Caminho inválido.' };
+    if (!existsSync(full)) return { ok: false, message: 'O arquivo ainda não existe nesta pasta. Sincronize.' };
+    const err = await shell.openPath(full);
+    if (err) return { ok: false, message: err };
+    return { ok: true };
+  }
+
+  async setFolderSelected(name: string, selected: boolean): Promise<{ ok: boolean; message?: string }> {
+    const folder = normalizeRel(name);
+    if (!folder || folder.includes('/')) return { ok: false, message: 'Pasta inválida.' };
+    if (selected) {
+      this.settings.disabledFolders = this.settings.disabledFolders.filter((d) => d !== folder);
+    } else if (!this.settings.disabledFolders.includes(folder)) {
+      this.settings.disabledFolders.push(folder);
+    }
+    saveSettings(this.settings);
+    this.emit({ type: 'state' });
+    if (this.loggedIn) await this.syncNow();
+    return { ok: true };
+  }
+
+  // ---------- importacao ----------
+  private captionTooLong(caption: string): boolean {
+    return caption.length > 1024;
+  }
+
+  async pickImportFiles(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
+    if (!this.readyForImport()) return { ok: false, message: 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
+      title: 'Importar arquivos para o Merlin Driver',
+      buttonLabel: 'Importar',
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (res.canceled || !res.filePaths.length) return { ok: false, message: 'cancelado' };
+    // cada arquivo vai para a pasta da sua categoria (Fotos, Vídeos, Músicas, Documentos, Compactados, Outros)
+    const jobs = res.filePaths.map((abs) => ({ abs, rel: categoryPathForFile(abs) }));
+    return this.runImport(jobs);
+  }
+
+  async pickImportFolder(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
+    if (!this.readyForImport()) return { ok: false, message: 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
+      title: 'Importar uma pasta inteira para o Merlin Driver',
+      buttonLabel: 'Importar pasta',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return { ok: false, message: 'cancelado' };
+    const chosen = res.filePaths[0];
+    const top = basename(chosen);
+    if (!top) return { ok: false, message: 'Escolha uma pasta (não a raiz do disco).' };
+    let list: Array<{ abs: string; rel: string }>;
+    try {
+      list = await walkFiles(chosen);
+    } catch (e: any) {
+      return { ok: false, message: 'Não foi possível ler a pasta: ' + (e.message || e) };
+    }
+    // separa automaticamente cada arquivo pela sua categoria (Fotos, Vídeos, Músicas, ...)
+    const jobs = list.map((x) => ({ abs: x.abs, rel: categoryPathForFile(x.abs) }));
+    if (!jobs.length) return { ok: false, message: 'A pasta escolhida está vazia.' };
+    void top;
+    return this.runImport(jobs);
+  }
+
+  // Evita colisao de nomes iguais dentro da mesma importacao (ex.: duas subpastas com foto.jpg).
+  private uniqueImportRel(relRaw: string, used: Set<string>): string {
+    const rel = normalizeRel(relRaw);
+    if (!used.has(rel.toLowerCase())) {
+      used.add(rel.toLowerCase());
+      return rel;
+    }
+    const slash = rel.lastIndexOf('/');
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : '';
+    const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+    const dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    const ext = dot > 0 ? base.slice(dot) : '';
+    for (let n = 2; n < 10000; n++) {
+      const candidate = `${dir}${stem} (${n})${ext}`;
+      if (!used.has(candidate.toLowerCase())) {
+        used.add(candidate.toLowerCase());
+        return candidate;
+      }
+    }
+    const fallback = `${dir}${stem} (${Date.now()})${ext}`;
+    used.add(fallback.toLowerCase());
+    return fallback;
+  }
+
+  private readyForImport(): boolean {
+    return this.loggedIn && !!this.settings.rootPath && this.cf.ready && !!this.tg;
+  }
+
+  private emitUpload(u: UploadSnapshot): void {
+    this.upload = u;
+    this.emit({ type: 'upload', ...u });
+  }
+
+  private async runImport(jobs: Array<{ abs: string; rel: string }>): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
+    if (this.uploading) return { ok: false, message: 'Já existe uma importação em andamento.' };
+    this.uploading = true;
+    let imported = 0;
+    const errors: string[] = [];
+    this.emit({ type: 'state' });
+    try {
+      const used = new Set<string>();
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i];
+        const rel = this.uniqueImportRel(job.rel, used);
+        try {
+          await this.importOne(job.abs, rel, i, jobs.length, 'import', rel);
+          imported++;
+        } catch (e: any) {
+          const msg = humanError(e);
+          errors.push(`${rel}: ${msg}`);
+          this.emitUpload({ rel, label: rel, purpose: 'import', phase: 'error', done: 0, total: 0, index: i, count: jobs.length, message: msg });
+        }
+      }
+    } finally {
+      this.uploading = false;
+      this.upload = null;
+      this.emit({ type: 'state' });
+    }
+    if (imported > 0) {
+      await this.syncNow();
+    }
+    return { ok: imported > 0, imported, failed: errors.length, errors: errors.slice(0, 6), message: errors.length && !imported ? errors[0] : undefined };
+  }
+
+  // Remove as mensagens de um arquivo do canal certo (principal ou indice).
+  private async deleteFileMessages(row: FileRow, parts: PartRow[]): Promise<void> {
+    if (!this.tg) return;
+    const mainIds: number[] = [];
+    const idxIds: number[] = [];
+    for (const p of parts) {
+      if (p.src === 'idx') idxIds.push(p.msgId);
+      else mainIds.push(p.msgId);
+    }
+    if (row.headMsgId > 0 && !mainIds.includes(row.headMsgId)) mainIds.push(row.headMsgId);
+    if (mainIds.length) await this.tg.deleteMessages(mainIds, this.settings.channel).catch(() => undefined);
+    if (idxIds.length && this.settings.indexChannel) await this.tg.deleteMessages(idxIds, this.settings.indexChannel).catch(() => undefined);
+  }
+
+  // Envia um arquivo. Importacoes vao para o canal principal SEM legenda (so o nome do arquivo);
+  // multiparte e instaladores de atualizacao ganham um registro no canal de indice.
+  private async importOne(abs: string, rel: string, index: number, count: number, purpose: 'import' | 'update' = 'import', label = rel): Promise<void> {
+    if (!this.tg) throw new Error('Telegram desconectado.');
+    const st = await fsp.stat(abs);
+    if (!st.isFile()) throw new Error('não é um arquivo');
+    const size = st.size;
+    if (size <= 0) throw new Error('arquivos vazios não são suportados');
+    const mtime = Math.floor(st.mtimeMs / 1000);
+    const id = randomBytes(8).toString('hex');
+    const nParts = Math.ceil(size / partMax());
+    const fileName = basename(rel);
+    const internal = isInternalPath(rel);
+    const dest: 'main' | 'idx' = purpose === 'update' ? 'idx' : 'main';
+    const base = { rel, label, purpose, index, count };
+
+    this.emitUpload({ ...base, phase: 'hash', done: 0, total: size });
+    const sha = await sha256Range(abs, 0, size, (done) => {
+      this.emitUpload({ ...base, phase: 'hash', done, total: size });
+    });
+
+    let targetRef = dest === 'idx' ? await this.ensureIndexChannel(true) : null;
+    const old = this.db.getFileByPath(rel);
+    const oldParts = old ? this.db.getParts(old.id) : [];
+    const postedMain: number[] = [];
+    const postedIdx: number[] = [];
+    const sentParts: Array<{ msgId: number; size: number; docId: string; accessHash: string; fileRef: string; dcId: number }> = [];
+    try {
+      for (let i = 0; i < nParts; i++) {
+        const partOffset = i * partMax();
+        const partSize = Math.min(partMax(), size - partOffset);
+        const partName = nParts > 1 ? `${fileName}.part${String(i + 1).padStart(3, '0')}` : fileName;
+        this.emitUpload({ ...base, phase: 'upload', done: 0, total: partSize });
+        const sent = await this.tg.postDocument(abs, partName, partOffset, partSize, '', (sentBytes) => {
+          this.emitUpload({ ...base, phase: 'upload', done: sentBytes, total: partSize });
+        }, targetRef);
+        if (dest === 'idx') postedIdx.push(sent.msgId);
+        else postedMain.push(sent.msgId);
+        sentParts.push({ msgId: sent.msgId, size: partSize, docId: sent.docId, accessHash: sent.accessHash, fileRef: sent.fileRef, dcId: sent.dcId });
+      }
+
+      // multiparte (em qualquer canal) ou instalador no indice precisam de registro no canal de indice
+      if (nParts > 1 || dest === 'idx') {
+        const idxRef = targetRef || await this.ensureIndexChannel(true);
+        if (!idxRef) throw new Error('Não foi possível preparar o canal de índice.');
+        const record = makeFileMetaRecord({
+          id, path: rel, size, sha256: sha, mtime, channel: dest === 'idx' ? 'idx' : 'main',
+          parts: sentParts.map((p) => ({ msgId: p.msgId, size: p.size })),
+        });
+        const text = JSON.stringify(record);
+        if (text.length > 4096) throw new Error('Arquivo grande demais para o registro de metadados do Telegram.');
+        const recMsgId = await this.tg.sendText(text, idxRef);
+        postedIdx.push(recMsgId);
+        this.indexRecordMsgs.set(id, recMsgId);
+        targetRef = idxRef;
+      }
+
+      for (let i = 0; i < sentParts.length; i++) {
+        const p = sentParts[i];
+        this.db.upsertPart({
+          fileId: id, idx: i, size: p.size, sha256: sha, msgId: p.msgId,
+          docId: p.docId, accessHash: p.accessHash, fileRef: p.fileRef, dcId: p.dcId,
+          kind: 'doc', thumb: '', src: dest,
+        });
+      }
+      this.db.upsertHead({ id, path: rel, size, sha256: sha, mtime, parts: nParts, headMsgId: 0 });
+
+      if (old && old.id !== id) {
+        await this.deleteFileMessages(old, oldParts);
+        if (!internal) {
+          this.needsRecreate.add(rel);
+          try {
+            await this.cf.remove(rel);
+          } catch {
+            const full = safeJoin(this.settings.rootPath || '', rel);
+            if (full) await fsp.unlink(full).catch(() => undefined);
+          }
+        }
+      }
+      this.emitUpload({ ...base, phase: 'done', done: size, total: size });
+    } catch (e) {
+      // limpa mensagens parciais deste arquivo
+      if (postedMain.length) await this.tg.deleteMessages(postedMain, this.settings.channel).catch(() => undefined);
+      if (postedIdx.length) {
+        const idxRef = targetRef || this.settings.indexChannel;
+        if (idxRef) await this.tg.deleteMessages(postedIdx, idxRef).catch(() => undefined);
+      }
+      this.db.removeFile(id);
+      throw e;
+    }
+  }
+
+  // ---------- atualizacoes pelo proprio canal (.updates/windows oculto) ----------
+  private updateManifest(): UpdateManifest | null {
+    const raw = this.db.getMeta('updateManifest');
+    if (!raw) return null;
+    try {
+      return parseUpdateManifest(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  // Descobre se o app instalado veio do NSIS (.exe) ou do MSI, para escolher o instalador certo.
+  private detectInstallKind(): InstallerKind | null {
+    if (this.installKindCache !== undefined) return this.installKindCache;
+    this.installKindCache = null;
+    if (process.platform !== 'win32') return this.installKindCache;
+    try {
+      const ps = "$e = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Merlin Drive*' -or $_.DisplayName -like 'Merlin Driver*' } | Select-Object -First 1; if ($e) { if ($e.WindowsInstaller -eq 1 -or ([string]$e.UninstallString) -match 'msiexec') { 'msi' } else { 'nsis' } }";
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 15000,
+      }).trim();
+      if (out === 'msi' || out === 'nsis') this.installKindCache = out;
+    } catch {
+      // sem registro legivel: cai no instalador disponivel
+    }
+    return this.installKindCache;
+  }
+
+  private pickUpdateEntry(man: UpdateManifest): UpdateFileEntry | null {
+    const kind = this.detectInstallKind();
+    if (kind) {
+      const same = man.files.find((f) => f.kind === kind);
+      if (same) return same;
+    }
+    return man.files.find((f) => f.kind === 'nsis') || man.files.find((f) => f.kind === 'msi') || null;
+  }
+
+  private buildUpdateView(): UpdateView {
+    const current = app.getVersion();
+    const man = this.updateManifest();
+    const newer = !!man && compareVersions(man.ver, current) > 0;
+    const entry = man ? this.pickUpdateEntry(man) : null;
+    const available = newer && !!entry;
+    const run = this.updateRun;
+    const sameVersion = !!man && run.version === man.ver;
+    return {
+      current,
+      hasManifest: !!man,
+      latest: man ? man.ver : null,
+      available,
+      notes: man ? man.notes : '',
+      publishedAt: man ? man.at : 0,
+      kind: entry ? entry.kind : null,
+      size: available && entry ? entry.size : 0,
+      phase: sameVersion && run.phase !== 'idle' ? run.phase : 'idle',
+      progressDone: sameVersion ? run.done : 0,
+      progressTotal: sameVersion ? run.total : 0,
+      error: sameVersion ? run.error : '',
+    };
+  }
+
+  // Botao "Verificar atualizacoes": relê os metadados do canal e compara com a versao instalada.
+  async checkForUpdate(): Promise<{ ok: boolean; message?: string; update: UpdateView }> {
+    if (!this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.', update: this.buildUpdateView() };
+    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing') {
+      return { ok: false, message: 'Há uma atualização em andamento.', update: this.buildUpdateView() };
+    }
+    if (!this.devMock) {
+      if (!this.tg) return { ok: false, message: 'Telegram desconectado.', update: this.buildUpdateView() };
+      this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
+      await this.syncNow();
+      if (this.syncError) {
+        const update = this.buildUpdateView();
+        update.phase = 'error';
+        update.error = `Não foi possível verificar agora: ${this.syncError}`;
+        return { ok: false, message: update.error, update };
+      }
+    }
+    this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
+    this.emit({ type: 'state' });
+    return { ok: true, update: this.buildUpdateView() };
+  }
+
+  // Baixa o instalador do Telegram, confere o SHA-256 e devolve o arquivo pronto para instalar.
+  async installUpdate(): Promise<{ ok: boolean; message?: string; simulated?: boolean; version?: string; file?: string; kind?: InstallerKind; sha256?: string }> {
+    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing') {
+      return { ok: false, message: 'Já existe uma atualização em andamento.' };
+    }
+    if (!this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.' };
+    if (this.uploading) return { ok: false, message: 'Aguarde a importação atual terminar antes de instalar a atualização.' };
+    const man = this.updateManifest();
+    if (!man) return { ok: false, message: 'Nenhuma atualização foi publicada no canal ainda.' };
+    if (compareVersions(man.ver, app.getVersion()) <= 0) {
+      return { ok: false, message: `Você já está na versão mais recente (v${app.getVersion()}).` };
+    }
+    const entry = this.pickUpdateEntry(man);
+    if (!entry) return { ok: false, message: 'O manifesto de atualização não tem um instalador compatível com este computador.' };
+
+    let file: FileRow | null = null;
+    if (!this.devMock) {
+      if (!this.tg) return { ok: false, message: 'Telegram desconectado.' };
+      file = this.db.getFileById(entry.fid);
+      if (!file || !file.complete || file.size !== entry.size || file.sha256.toLowerCase() !== entry.sha256.toLowerCase() || file.path !== updateFilePath(man.ver, entry.name)) {
+        return { ok: false, message: 'O instalador da atualização ainda não está no índice local. Use Sincronizar (ou Reconstruir índice) e tente de novo.' };
+      }
+    }
+
+    const dir = join(userDataDir(), 'updates');
+    await fsp.mkdir(dir, { recursive: true }).catch(() => undefined);
+    const dest = join(dir, entry.name);
+    try {
+      for (const f of await fsp.readdir(dir)) {
+        if (f !== entry.name) await fsp.rm(join(dir, f), { recursive: true, force: true }).catch(() => undefined);
+      }
+      await fsp.rm(dest, { force: true }).catch(() => undefined);
+    } catch {
+      // ignora limpeza
+    }
+
+    this.updateRun = { phase: 'downloading', done: 0, total: entry.size, error: '', version: man.ver };
+    this.emit({ type: 'state' });
+    const hash = createHash('sha256');
+    let written = 0;
+    let lastTick = 0;
+    let fh: Awaited<ReturnType<typeof fsp.open>> | null = null;
+    try {
+      fh = await fsp.open(dest, 'w');
+      const onChunk = async (chunk: Buffer): Promise<void> => {
+        await fh!.write(chunk);
+        hash.update(chunk);
+        written += chunk.length;
+        const now = Date.now();
+        if (now - lastTick >= 120 || written >= entry.size) {
+          lastTick = now;
+          this.updateRun.done = written;
+          this.scheduleState();
+        }
+      };
+      if (this.devMock) {
+        // modo dev: bytes sinteticos (zeros) para exercitar download + SHA-256 sem Telegram
+        await this.streamSyntheticZeros(entry.size, 0, entry.size, async (piece) => {
+          await onChunk(piece);
+          return true;
+        });
+      } else {
+        await this.streamFileRange(file!, 0, file!.size, onChunk);
+      }
+      await fh.close();
+      fh = null;
+    } catch (e: any) {
+      try {
+        await fh?.close();
+      } catch {
+        // ignora
+      }
+      await fsp.rm(dest, { force: true }).catch(() => undefined);
+      const msg = humanError(e);
+      this.updateRun = { phase: 'error', done: 0, total: 0, error: msg, version: man.ver };
+      this.emit({ type: 'state' });
+      return { ok: false, message: msg };
+    }
+
+    this.updateRun.phase = 'verifying';
+    this.emit({ type: 'state' });
+    const got = hash.digest('hex');
+    if (written !== entry.size || got !== entry.sha256.toLowerCase()) {
+      await fsp.rm(dest, { force: true }).catch(() => undefined);
+      const msg = 'O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado.';
+      this.updateRun = { phase: 'error', done: 0, total: 0, error: msg, version: man.ver };
+      this.emit({ type: 'state' });
+      return { ok: false, message: msg };
+    }
+
+    if (this.devMock || !app.isPackaged) {
+      await fsp.rm(dest, { force: true }).catch(() => undefined);
+      this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
+      this.emit({ type: 'state' });
+      return {
+        ok: false,
+        simulated: true,
+        message: `Atualização v${man.ver} baixada e conferida (SHA-256 ok). A instalação só é executada no app instalado (modo desenvolvimento).`,
+      };
+    }
+
+    this.updateRun.phase = 'installing';
+    this.emit({ type: 'state' });
+    return { ok: true, version: man.ver, file: dest, kind: entry.kind, sha256: got };
+  }
+
+  private async inspectUpdateFile(abs: string): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; size?: number }> {
+    const p = resolve(String(abs || ''));
+    const parsed = parseInstallerName(p);
+    if (!parsed) {
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi (ex.: MerlinDriver-Setup-1.3.0.exe).' };
+    }
+    try {
+      const st = await fsp.stat(p);
+      if (!st.isFile() || st.size <= 0) return { ok: false, message: 'O arquivo escolhido está vazio ou não é um arquivo.' };
+      return { ok: true, path: p, name: parsed.name, version: parsed.version, kind: parsed.kind, size: st.size };
+    } catch (e: any) {
+      return { ok: false, message: 'Não foi possível ler o instalador: ' + String(e?.message || e) };
+    }
+  }
+
+  // Abre o seletor de arquivo do instalador (a publicacao em si e feita por publishUpdate).
+  async pickUpdateFile(): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; size?: number }> {
+    if (this.devMock) return { ok: false, message: 'Publicação de atualizações indisponível no modo de desenvolvimento.' };
+    if (!this.loggedIn || !this.tg) return { ok: false, message: 'Entre no Telegram primeiro.' };
+    const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
+      title: 'Escolha o instalador para publicar como atualização',
+      buttonLabel: 'Escolher instalador',
+      defaultPath: app.getPath('downloads'),
+      filters: [{ name: 'Instalador do Merlin Driver (.exe ou .msi)', extensions: ['exe', 'msi'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) return { ok: false, message: 'cancelado' };
+    return this.inspectUpdateFile(res.filePaths[0]);
+  }
+
+  // Publica o instalador na area oculta do canal e grava o manifesto (k:"u") que os clientes leem.
+  async publishUpdate(abs: string, notes = ''): Promise<{ ok: boolean; message?: string; update?: UpdateView }> {
+    if (this.devMock) return { ok: false, message: 'Publicação de atualizações indisponível no modo de desenvolvimento.' };
+    if (!this.loggedIn || !this.tg) return { ok: false, message: 'Entre no Telegram primeiro.' };
+    if (this.uploading) return { ok: false, message: 'Já existe uma importação ou publicação em andamento.' };
+    const info = await this.inspectUpdateFile(abs);
+    if (!info.ok || !info.path || !info.version || !info.kind || !info.name) {
+      return { ok: false, message: info.message || 'Instalador inválido.' };
+    }
+    try {
+      await this.ensureChannel();
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
+    const ver = info.version;
+    const kind = info.kind;
+    const rel = updateFilePath(ver, info.name);
+    const label = `Atualização v${ver} — ${info.name}`;
+    this.uploading = true;
+    this.emit({ type: 'state' });
+    let row: FileRow | null = null;
+    let manifestPosted = false;
+    let idxRef: { id: string; accessHash: string; title: string } | null = null;
+    let newManifestMsgId = 0;
+    // o id do manifesto tambem fica no SQLite para apagar o antigo depois de reiniciar o app
+    const oldManifestMsgId = this.manifestMsgId || Number(this.db.getMeta('manifestMsgId') || '0') || 0;
+    try {
+      idxRef = await this.ensureIndexChannel(true);
+      if (!idxRef) throw new Error('Não foi possível preparar o canal de índice de atualizações.');
+      await this.importOne(info.path, rel, 0, 1, 'update', label);
+      row = this.db.getFileByPath(rel);
+      if (!row) throw new Error('O instalador não apareceu no índice local após o envio.');
+      const old = this.updateManifest();
+      const keepOther = old && old.ver === ver ? old.files.filter((f) => f.kind !== kind) : [];
+      const manifest: UpdateManifest = {
+        v: 1,
+        k: 'u',
+        app: 'windows',
+        ver,
+        at: Math.floor(Date.now() / 1000),
+        notes: String(notes || '').trim().slice(0, 300) || (old && old.ver === ver ? old.notes : ''),
+        files: [...keepOther, { kind, fid: row.id, name: info.name, size: row.size, sha256: row.sha256 }],
+      };
+      const text = JSON.stringify(manifest);
+      if (text.length > 1024) throw new Error('Manifesto de atualização longo demais (limite de 1024 caracteres).');
+      newManifestMsgId = await this.tg.sendText(text, idxRef);
+      manifestPosted = true;
+      this.db.setMeta('updateManifest', text);
+      this.db.setMeta('manifestMsgId', String(newManifestMsgId));
+      this.manifestMsgId = newManifestMsgId;
+      if (oldManifestMsgId > 0 && oldManifestMsgId !== newManifestMsgId) {
+        await this.tg.deleteMessages([oldManifestMsgId], idxRef).catch(() => undefined);
+      }
+      // remove do canal de indice instaladores e registros antigos (versoes anteriores ou substituidos)
+      const keep = new Set(manifest.files.map((f) => f.fid));
+      const stale = this.db.listCompleteFiles().filter((f) => isInternalPath(f.path) && !keep.has(f.id));
+      for (const oldFile of stale) {
+        try {
+          const oldParts = this.db.getParts(oldFile.id);
+          await this.deleteFileMessages(oldFile, oldParts);
+          const recMsg = this.indexRecordMsgs.get(oldFile.id);
+          if (recMsg) {
+            await this.tg.deleteMessages([recMsg], idxRef).catch(() => undefined);
+            this.indexRecordMsgs.delete(oldFile.id);
+          }
+          const oldPath = oldFile.path;
+          const oldVerDir = oldPath.split('/').slice(0, 3).join('/');
+          const stillUsed = this.db.listCompleteFiles().some((f) => f.id !== oldFile.id && f.path.startsWith(oldVerDir + '/'));
+          if (!stillUsed && isInternalPath(oldVerDir)) {
+            // nao apaga diretorio no Telegram (nao existe como mensagem); apenas o registro local
+          }
+          this.db.removeFile(oldFile.id);
+        } catch {
+          // limpeza de versao antiga e melhor esforco
+        }
+      }
+      this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
+      this.log(`Atualização v${ver} (${kind}) publicada no canal.`);
+      return { ok: true, update: this.buildUpdateView() };
+    } catch (e: any) {
+      if (!manifestPosted && row) {
+        const parts = this.db.getParts(row.id);
+        await this.deleteFileMessages(row, parts);
+        const recMsg = this.indexRecordMsgs.get(row.id);
+        if (recMsg && idxRef) {
+          await this.tg!.deleteMessages([recMsg], idxRef).catch(() => undefined);
+          this.indexRecordMsgs.delete(row.id);
+        }
+        this.db.removeFile(row.id);
+      }
+      return { ok: false, message: humanError(e) };
+    } finally {
+      this.uploading = false;
+      this.upload = null;
+      this.emit({ type: 'state' });
+    }
+  }
+
+  // ---------- estado para a UI ----------
+
+  // ---------- renomear / lixeira / excluir (app + painel web) ----------
+  // Modelo: o nome fisico no Telegram (documento) nao muda. Renomear, mover para a
+  // lixeira e restaurar sao operacoes logicas persistidas como registro k:"r" no canal
+  // de indice, aplicadas na sincronizacao e na reconstrucao do indice (inclusive em
+  // outro computador da mesma conta). Excluir de vez apaga as mensagens das partes e
+  // deixa uma lapide k:"d" para o arquivo nao ressuscitar numa reconstrucao.
+  private uniquePath(desired: string, selfId: string): string {
+    if (!this.db.getFileByPath(desired) || this.db.getFileByPath(desired)?.id === selfId) return desired;
+    const slash = desired.lastIndexOf('/');
+    const dir = slash >= 0 ? desired.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? desired.slice(slash + 1) : desired;
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    for (let i = 2; i < 1000; i++) {
+      const cand = `${dir}${base} (${i})${ext}`;
+      const existing = this.db.getFileByPath(cand);
+      if (!existing || existing.id === selfId) return cand;
+    }
+    return desired;
+  }
+
+  private async postIndexOp(record: Record<string, unknown>): Promise<void> {
+    if (this.devMock) return;
+    if (!this.tg || !this.loggedIn) throw new Error('Entre no Telegram primeiro.');
+    const idxRef = await this.ensureIndexChannel(true);
+    if (!idxRef) throw new Error('Canal de índice indisponível.');
+    await this.tg.sendText(JSON.stringify(record), idxRef);
+  }
+
+  private async moveFileLogical(file: FileRow, newPath: string): Promise<void> {
+    await this.postIndexOp({ v: 2, k: 'r', id: file.id, p: newPath, at: Math.floor(Date.now() / 1000) });
+    const oldPath = file.path;
+    this.db.renameFile(file.id, newPath);
+    if (this.settings.pinned.includes(oldPath)) {
+      this.settings.pinned = this.settings.pinned.map((p) => (p === oldPath ? newPath : p));
+      saveSettings(this.settings);
+    }
+    if (this.cf.ready) {
+      try {
+        await this.cf.remove(oldPath);
+      } catch {
+        // placeholder antigo some na reconciliacao
+      }
+      await this.reconcile().catch(() => undefined);
+    }
+    this.emit({ type: 'state' });
+  }
+
+  async renameFile(relRaw: string, newNameRaw: string): Promise<{ ok: boolean; message?: string; path?: string }> {
+    const rel = normalizeRel(relRaw);
+    const file = this.db.getFileByPath(rel);
+    if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
+    if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ser renomeado.' };
+    const newName = sanitizeFileName(String(newNameRaw || ''), '');
+    if (!newName) return { ok: false, message: 'Informe um nome válido.' };
+    const slash = rel.lastIndexOf('/');
+    const dir = slash >= 0 ? rel.slice(0, slash) : '';
+    const newPath = dir ? `${dir}/${newName}` : newName;
+    if (newPath === rel) return { ok: true, path: rel };
+    const clash = this.db.getFileByPath(newPath);
+    if (clash && clash.id !== file.id) return { ok: false, message: `Já existe um arquivo chamado “${newName}” nesta pasta.` };
+    try {
+      await this.moveFileLogical(file, newPath);
+      return { ok: true, path: newPath };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
+  }
+
+  async trashFile(relRaw: string): Promise<{ ok: boolean; message?: string; path?: string }> {
+    const rel = normalizeRel(relRaw);
+    const file = this.db.getFileByPath(rel);
+    if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
+    if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ir para a lixeira.' };
+    if (topFolderOf(rel) === TRASH_FOLDER) return { ok: true, path: rel };
+    const name = rel.split('/').pop() || rel;
+    const newPath = this.uniquePath(`${TRASH_FOLDER}/${name}`, file.id);
+    try {
+      await this.moveFileLogical(file, newPath);
+      return { ok: true, path: newPath };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
+  }
+
+  async restoreFile(relRaw: string): Promise<{ ok: boolean; message?: string; path?: string }> {
+    const rel = normalizeRel(relRaw);
+    const file = this.db.getFileByPath(rel);
+    if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
+    if (topFolderOf(rel) !== TRASH_FOLDER) return { ok: false, message: 'Este arquivo não está na lixeira.' };
+    const name = rel.split('/').pop() || rel;
+    const newPath = this.uniquePath(categoryPathForFile(name), file.id);
+    try {
+      await this.moveFileLogical(file, newPath);
+      return { ok: true, path: newPath };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
+  }
+
+  async deleteFilePermanent(relRaw: string): Promise<{ ok: boolean; message?: string }> {
+    const rel = normalizeRel(relRaw);
+    const file = this.db.getFileByPath(rel);
+    if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
+    if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ser excluído por aqui.' };
+    try {
+      // lapide primeiro: se algo falhar no meio, a reconstrucao nao ressuscita o arquivo
+      await this.postIndexOp({ v: 2, k: 'd', id: file.id, at: Math.floor(Date.now() / 1000) });
+      if (!this.devMock && this.tg) {
+        const parts = this.db.getParts(file.id);
+        const mainIds = parts.filter((p) => p.src === 'main').map((p) => p.msgId);
+        const idxIds = parts.filter((p) => p.src === 'idx').map((p) => p.msgId);
+        if (mainIds.length) await this.tg.deleteMessages(mainIds, this.settings.channel);
+        if (idxIds.length && this.settings.indexChannel) await this.tg.deleteMessages(idxIds, this.settings.indexChannel);
+        const recordMsg = this.indexRecordMsgs.get(file.id);
+        if (recordMsg && this.settings.indexChannel) {
+          await this.tg.deleteMessages([recordMsg], this.settings.indexChannel).catch(() => undefined);
+          this.indexRecordMsgs.delete(file.id);
+        }
+      }
+      this.db.removeFile(file.id);
+      if (this.settings.pinned.includes(rel)) {
+        this.settings.pinned = this.settings.pinned.filter((p) => p !== rel);
+        saveSettings(this.settings);
+      }
+      if (this.cf.ready) {
+        try {
+          await this.cf.remove(rel);
+        } catch {
+          // ignora
+        }
+        await this.reconcile().catch(() => undefined);
+      }
+      this.emit({ type: 'state' });
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
+  }
+
+  // ---------- painel web local ----------
+  private webListFiles(): WebFile[] {
+    return this.db
+      .listCompleteFiles()
+      .filter((f) => !isInternalPath(f.path))
+      .map((f) => ({
+        id: f.id,
+        path: f.path,
+        name: f.path.split('/').pop() || f.path,
+        folder: topFolderOf(f.path),
+        size: f.size,
+        mtime: f.mtime,
+        trashed: topFolderOf(f.path) === TRASH_FOLDER,
+      }));
+  }
+
+  private async webStreamRange(id: string, start: number, end: number, onChunk: (piece: Buffer) => Promise<boolean>): Promise<void> {
+    const file = this.db.getFileById(id);
+    if (!file) throw new Error('Arquivo não encontrado no índice.');
+    const length = Math.max(0, end - start + 1);
+    if (this.devMock) {
+      await this.streamSyntheticZeros(file.size, start, length, onChunk);
+      return;
+    }
+    if (!this.loggedIn || !this.tg) throw new Error('Telegram desconectado.');
+    await this.streamFileRange(file, start, length, onChunk);
+  }
+
+  private ensureWebToken(): string {
+    if (!this.settings.webToken || this.settings.webToken.length < 24) {
+      this.settings.webToken = randomBytes(24).toString('base64url');
+      saveSettings(this.settings);
+    }
+    return this.settings.webToken;
+  }
+
+  private async startWebPanelIfEnabled(): Promise<void> {
+    if (!this.settings.webEnabled || !this.webPanel) return;
+    const token = this.ensureWebToken();
+    const status = await this.webPanel.start({ port: this.settings.webPort, lan: this.settings.webLan, token });
+    if (status.running) this.log(`Painel web local em ${status.url} (token na tela do app)`);
+    else if (status.error) this.log('Painel web: ' + status.error);
+    this.emit({ type: 'state' });
+  }
+
+  async setWebPanel(opts: { enabled?: boolean; port?: number; lan?: boolean; regenerateToken?: boolean }): Promise<{ ok: boolean; message?: string; web: WebPanelStatus & { token: string } }> {
+    if (opts.port !== undefined) {
+      const port = Number(opts.port);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        return { ok: false, message: 'Porta inválida: use um número entre 1024 e 65535.', web: this.webStatus() };
+      }
+      this.settings.webPort = port;
+    }
+    if (opts.lan !== undefined) this.settings.webLan = !!opts.lan;
+    if (opts.enabled !== undefined) this.settings.webEnabled = !!opts.enabled;
+    if (opts.regenerateToken) this.settings.webToken = randomBytes(24).toString('base64url');
+    saveSettings(this.settings);
+    if (this.settings.webEnabled) {
+      if (!this.loggedIn && !this.devMock) {
+        return { ok: false, message: 'Entre no Telegram para ligar o painel web.', web: this.webStatus() };
+      }
+      await this.startWebPanelIfEnabled();
+      const web = this.webStatus();
+      return { ok: web.running, message: web.running ? undefined : web.error || 'Não foi possível iniciar o painel web.', web };
+    }
+    await this.webPanel?.stop().catch(() => undefined);
+    this.emit({ type: 'state' });
+    return { ok: true, web: this.webStatus() };
+  }
+
+  private webStatus(): WebPanelStatus & { token: string } {
+    const base = this.webPanel
+      ? this.webPanel.status(this.settings.webEnabled)
+      : { enabled: this.settings.webEnabled, running: false, port: this.settings.webPort, lan: this.settings.webLan, url: '', error: '' };
+    return { ...base, port: base.running ? base.port : this.settings.webPort, lan: this.settings.webLan, token: this.settings.webToken || '' };
+  }
+
+  async openWebPanel(): Promise<{ ok: boolean; message?: string }> {
+    const web = this.webStatus();
+    if (!web.running || !web.url) return { ok: false, message: web.error || 'O painel web está desligado.' };
+    const err = await shell.openExternal(`${web.url}?token=${encodeURIComponent(this.ensureWebToken())}`).then(
+      () => '',
+      (e: any) => String(e?.message || e),
+    );
+    return err ? { ok: false, message: err } : { ok: true };
+  }
+
+  async getState(): Promise<UiState> {
+    const all = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path));
+    const disabled = new Set(this.settings.disabledFolders);
+    const pinned = new Set(this.settings.pinned);
+    const files: FileView[] = [];
+    const activeByRel = new Map<string, ActiveFetch>();
+    for (const af of this.activeFetches.values()) activeByRel.set(af.rel, af);
+
+    for (const f of all) {
+      let st: PlaceholderStat | null = null;
+      if (this.cf.ready) {
+        try {
+          st = await this.cf.stat(f.path);
+        } catch {
+          st = null;
+        }
+      }
+      const onDisk = st && st.exists ? st.onDisk : 0;
+      const af = activeByRel.get(f.path);
+      const isPinned = pinned.has(f.path) || (st ? st.pinState === 1 : false);
+      let state: FileView['state'];
+      if (af) state = 'downloading';
+      else if (isPinned) state = 'pinned';
+      else if (onDisk >= f.size && f.size > 0) state = 'local';
+      else if (onDisk > 0) state = 'partial';
+      else if (this.cf.ready && st && !st.exists) state = 'missing';
+      else state = 'cloud';
+      const top = topFolderOf(f.path);
+      files.push({
+        id: f.id,
+        path: f.path,
+        name: top ? f.path.slice(top.length + 1) : f.path,
+        size: f.size,
+        mtime: f.mtime,
+        onDisk: Math.min(onDisk, f.size),
+        state,
+        pinned: isPinned,
+        selected: !top || !disabled.has(top),
+        topFolder: top,
+        downloading: af ? { done: Math.min(af.done, af.total), total: af.total } : null,
+      });
+    }
+
+    const folderMap = new Map<string, FolderView>();
+    for (const f of files) {
+      if (!f.topFolder) continue;
+      let fv = folderMap.get(f.topFolder);
+      if (!fv) {
+        fv = {
+          name: f.topFolder,
+          selected: !disabled.has(f.topFolder),
+          files: 0,
+          bytes: 0,
+          localBytes: 0,
+          pinned: 0,
+          isCategory: categoryRank(f.topFolder) < CATEGORY_ORDER.length,
+          localOnly: false,
+        };
+        folderMap.set(f.topFolder, fv);
+      }
+      fv.files++;
+      fv.bytes += f.size;
+      fv.localBytes += f.onDisk;
+      if (f.pinned) fv.pinned++;
+    }
+    // pastas criadas pelo usuario no Explorer (mesmo vazias) tambem aparecem no app
+    const diskDirs = this.settings.rootPath ? await this.listTopDiskDirs(this.settings.rootPath) : [];
+    if (diskDirs.length) {
+      for (const m of mergeLocalFolderNames(Array.from(folderMap.keys()), diskDirs, this.settings.disabledFolders)) {
+        if (folderMap.has(m.name)) continue;
+        folderMap.set(m.name, {
+          name: m.name,
+          selected: !disabled.has(m.name),
+          files: 0,
+          bytes: 0,
+          localBytes: 0,
+          pinned: 0,
+          isCategory: categoryRank(m.name) < CATEGORY_ORDER.length,
+          localOnly: true,
+        });
+      }
+    }
+    // todas as pastas (categorias e locais) em ordem alfabética, igual ao Explorer
+    const folders = Array.from(folderMap.values()).sort(
+      (a, b) => a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' }) || a.name.localeCompare(b.name),
+    );
+
+    const activeFiles = files.filter((f) => f.topFolder !== TRASH_FOLDER);
+    const stats = {
+      files: activeFiles.length,
+      totalBytes: activeFiles.reduce((a, f) => a + f.size, 0),
+      localBytes: files.filter((f) => f.selected).reduce((a, f) => a + f.onDisk, 0),
+      selectedBytes: files.filter((f) => f.selected).reduce((a, f) => a + f.size, 0),
+      pinned: files.filter((f) => f.pinned).length,
+      downloading: activeByRel.size,
+    };
+
+    const home = app.getPath('home');
+    return {
+      version: app.getVersion(),
+      apiConfigured: !!this.api,
+      apiError: this.apiError,
+      loggedIn: this.loggedIn,
+      user: this.user,
+      rootPath: this.settings.rootPath,
+      defaultRootSuggestion: join(home, 'Merlin Driver'),
+      channel: this.settings.channel ? { id: this.settings.channel.id, title: this.settings.channel.title } : null,
+      helperReady: this.helperReady,
+      helperError: this.helperError,
+      syncing: this.syncing,
+      syncError: this.syncError,
+      files,
+      folders,
+      stats,
+      auth: { ...this.auth },
+      uploading: this.uploading,
+      upload: this.upload ? { ...this.upload } : null,
+      update: this.buildUpdateView(),
+      drive: this.driveInfo ? { ...this.driveInfo } : null,
+      web: this.webStatus(),
+    };
+  }
+
+  async shutdown(): Promise<void> {
+    this.stopping = true;
+    await this.webPanel?.stop().catch(() => undefined);
+    this.cancelQr();
+    if (this.stateTimer) clearTimeout(this.stateTimer);
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.localWatchTimer) {
+      clearInterval(this.localWatchTimer);
+      this.localWatchTimer = null;
+    }
+    this.stopLocalFsWatcher();
+    try {
+      if (this.cf.ready) await this.cf.stop();
+    } catch {
+      // ignora
+    }
+    try {
+      await this.tg?.destroy();
+    } catch {
+      // ignora
+    }
+    try {
+      this.db.close();
+    } catch {
+      // ignora
+    }
+  }
+}

@@ -1,0 +1,311 @@
+import { app, BrowserWindow, ipcMain, Menu, Tray } from 'electron';
+import { spawn } from 'node:child_process';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { MerlinCore, validateRootFolder } from './core';
+import type { InstallerKind } from './update';
+
+let win: BrowserWindow | null = null;
+let core: MerlinCore;
+let cleanedUp = false;
+let tray: Tray | null = null;
+let quitting = false;
+// Iniciado pelo logon/segundo plano: fica na bandeja e observa a pasta sem janela aberta.
+const startHidden = process.argv.includes('--background') || process.argv.includes('--hidden');
+
+// Em desenvolvimento (ou em modo mock, mesmo no app empacotado) usa um userData separado
+// para nunca misturar com os dados reais do app instalado.
+const devUserData = !app.isPackaged || process.env.MERLIN_DEV_MOCK === '1';
+if (devUserData) {
+  app.setPath('userData', join(app.getPath('appData'), 'MerlinDriver-Dev'));
+}
+
+// Migra os dados da versao anterior (nome antigo "Merlin Drive") na primeira execucao com o nome novo.
+function migrateOldUserData(): void {
+  try {
+    const appData = app.getPath('appData');
+    const newDir = app.getPath('userData');
+    const oldDir = join(appData, devUserData ? 'MerlinDrive-Dev' : 'Merlin Drive');
+    if (oldDir.toLowerCase() === newDir.toLowerCase()) return;
+    if (existsSync(join(newDir, 'settings.json')) || !existsSync(oldDir)) return;
+    mkdirSync(newDir, { recursive: true });
+    for (const f of ['settings.json', 'session.bin', 'index.db', 'index.db-wal', 'index.db-shm']) {
+      const src = join(oldDir, f);
+      if (existsSync(src)) copyFileSync(src, join(newDir, f));
+    }
+  } catch {
+    // migracao e melhor esforco; o app segue funcionando sem ela
+  }
+}
+migrateOldUserData();
+
+function psQuote(s: string): string {
+  return "'" + String(s).replace(/'/g, "''") + "'";
+}
+
+// Depois que o app fechar, executa o instalador baixado em modo silencioso e reabre o Merlin Driver.
+// O instalador roda por um PowerShell oculto e destacado, que espera o PID atual terminar para
+// liberar os arquivos, instala, apaga o instalador temporario e inicia o app de novo.
+function launchInstallerAfterExit(installer: string, kind: InstallerKind, appExe: string): { ok: boolean; message?: string } {
+  try {
+    const pid = process.pid;
+    const runInstaller =
+      kind === 'msi'
+        ? `Start-Process -FilePath 'msiexec.exe' -ArgumentList ${psQuote(`/i "${installer}" /qn /norestart`)} -PassThru -Wait`
+        : `Start-Process -FilePath ${psQuote(installer)} -ArgumentList '/S' -PassThru -Wait`;
+    const script = [
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `try { $me = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($me) { $me.WaitForExit(20000) | Out-Null } } catch {}`,
+      `Start-Sleep -Milliseconds 400`,
+      `try { ${runInstaller} } catch {}`,
+      `Start-Sleep -Milliseconds 600`,
+      `try { Remove-Item -LiteralPath ${psQuote(installer)} -Force -ErrorAction SilentlyContinue } catch {}`,
+      `if (Test-Path -LiteralPath ${psQuote(appExe)}) { Start-Process -FilePath ${psQuote(appExe)} }`,
+    ].join('; ');
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.on('error', () => undefined);
+    child.unref();
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, message: 'Não foi possível iniciar o instalador: ' + String(e?.message || e) };
+  }
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
+  app.whenReady().then(() => {
+    boot().catch((e) => {
+      console.error('boot falhou', e);
+      app.quit();
+    });
+  });
+}
+
+async function boot(): Promise<void> {
+  Menu.setApplicationMenu(null);
+  core = new MerlinCore();
+  setupTray();
+  setupAutoStart();
+  core.setWindowGetter(() => win);
+  core.setEmitter((evt) => {
+    if (win && !win.isDestroyed()) win.webContents.send('evt', evt);
+    if (process.env.MERLIN_DEV_LOG) {
+      try {
+        const { dataUrl: _d, ...rest } = evt as any;
+        appendFileSync(process.env.MERLIN_DEV_LOG, JSON.stringify({ t: Date.now(), ...rest }) + '\n');
+      } catch {
+        // ignora
+      }
+    }
+  });
+  registerIpc();
+  // A sessao e os servicos sobem antes da janela: evita a tela de login/QR piscar (ou
+  // iniciar um QR em segundo plano) quando o app ja esta logado, inclusive no --background.
+  await core.init().catch((e) => console.error('init falhou', e));
+  createWindow(!startHidden);
+}
+
+function iconFile(): string | undefined {
+  const iconCandidates = [
+    join(process.resourcesPath || '', 'icon.ico'),
+    join(__dirname, '..', 'build', 'icon.ico'),
+    join(__dirname, '..', 'build', 'icon.png'),
+  ];
+  return iconCandidates.find((p) => p && existsSync(p));
+}
+
+function createWindow(show = true): void {
+  const icon = iconFile();
+  win = new BrowserWindow({
+    width: 1240,
+    height: 840,
+    minWidth: 1020,
+    minHeight: 700,
+    backgroundColor: '#0b1220',
+    title: 'Merlin Driver',
+    ...(icon ? { icon } : {}),
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+  win.once('ready-to-show', () => {
+    if (show) win?.show();
+  });
+  if (process.env.MERLIN_CAPTURE_PATH) {
+    const capturePath = process.env.MERLIN_CAPTURE_PATH;
+    const delay = Number(process.env.MERLIN_CAPTURE_DELAY || '2500');
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(() => {
+        win?.webContents
+          .capturePage()
+          .then((img) => writeFileSync(capturePath, img.toPNG()))
+          .catch((e) => console.error('capture falhou', e));
+      }, delay);
+    });
+  }
+  // Com a bandeja ativa, fechar a janela apenas esconde: o observador continua sincronizando.
+  win.on('close', (e) => {
+    if (!quitting && tray) {
+      e.preventDefault();
+      win?.hide();
+    }
+  });
+  win.on('closed', () => {
+    win = null;
+  });
+  // impede navegacao para fora do app
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  void win.loadFile(join(__dirname, 'renderer', 'index.html'));
+}
+
+function showMainWindow(): void {
+  if (!win || win.isDestroyed()) {
+    createWindow(true);
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+// Icone na bandeja (somente no app real; em mock/dev o fechar encerra normalmente).
+function setupTray(): void {
+  if (devUserData) return;
+  try {
+    const icon = iconFile();
+    tray = new Tray(icon || join(process.resourcesPath || '', 'icon.ico'));
+    tray.setToolTip('Merlin Driver — sincronizando em segundo plano');
+    const menu = Menu.buildFromTemplate([
+      { label: 'Abrir Merlin Driver', click: () => showMainWindow() },
+      {
+        label: 'Sincronizar agora',
+        click: () => {
+          void core.syncNow().catch(() => undefined);
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Sair do Merlin Driver',
+        click: () => {
+          quitting = true;
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(menu);
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  } catch (e: any) {
+    tray = null;
+    console.error('tray falhou', e?.message || e);
+  }
+}
+
+// Inicia junto com o Windows em segundo plano (sem janela) para observar a pasta.
+function setupAutoStart(): void {
+  if (devUserData || !app.isPackaged) return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ['--background'] });
+  } catch {
+    // sem inicio automatico o app continua funcionando quando aberto manualmente
+  }
+}
+
+function registerIpc(): void {
+  const h = (channel: string, fn: (...args: any[]) => any) => {
+    ipcMain.handle(channel, async (_evt, ...args: any[]) => fn(...args));
+  };
+
+  h('state:get', () => core.getState());
+
+  // auth
+  h('auth:qr:start', () => core.startQr().catch((e: any) => ({ ok: false, message: String(e?.message || e) })));
+  h('auth:qr:cancel', () => core.cancelQr());
+  h('auth:send-code', (phone: string) => core.sendLoginCode(phone));
+  h('auth:submit-code', (code: string) => core.submitLoginCode(code));
+  h('auth:submit-password', (password: string) => core.submitPassword(password));
+  h('auth:phone:reset', () => core.resetPhoneLogin());
+  h('auth:logout', () => core.logout());
+
+  // pasta / unidade virtual / sync
+  h('root:choose', () => core.chooseRootFolder());
+  h('root:validate', (dir: string) => validateRootFolder(dir));
+  h('drive:mount', () => core.mountVirtualDrive());
+  h('drive:open', () => core.openVirtualDrive());
+  h('sync:now', () => core.syncNow().then(() => ({ ok: true })));
+  h('index:rebuild', () => core.rebuildIndex());
+
+  // arquivos
+  h('file:open', (rel: string) => core.openPath(rel));
+  h('file:pin', (rel: string, pinned: boolean) => core.pinPath(rel, pinned));
+  h('free:space', (target: { kind: 'all' | 'file' | 'folder'; rel?: string }) => core.freeSpace(target));
+  h('folder:select', (name: string, selected: boolean) => core.setFolderSelected(name, selected));
+  h('file:rename', (rel: string, newName: string) => core.renameFile(rel, newName));
+  h('file:trash', (rel: string) => core.trashFile(rel));
+  h('file:restore', (rel: string) => core.restoreFile(rel));
+  h('file:delete', (rel: string) => core.deleteFilePermanent(rel));
+  h('web:set', (opts: { enabled?: boolean; port?: number; lan?: boolean; regenerateToken?: boolean }) => core.setWebPanel(opts || {}));
+  h('web:open', () => core.openWebPanel());
+  h('import:files', () => core.pickImportFiles());
+  h('import:folder', () => core.pickImportFolder());
+
+  // atualizacoes pelo proprio canal do Telegram
+  h('update:check', () => core.checkForUpdate());
+  h('update:pick', () => core.pickUpdateFile());
+  h('update:publish', (filePath: string, notes?: string) => core.publishUpdate(filePath, notes));
+  h('update:install', async () => {
+    let res: Awaited<ReturnType<MerlinCore['installUpdate']>>;
+    try {
+      res = await core.installUpdate();
+    } catch (e: any) {
+      return { ok: false, message: String(e?.message || e) };
+    }
+    if (!res.ok || !res.file || !res.kind) return res;
+    const launched = launchInstallerAfterExit(res.file, res.kind, process.execPath);
+    if (!launched.ok) return launched;
+    cleanedUp = true;
+    try {
+      await core.shutdown();
+    } catch (err) {
+      console.error('shutdown', err);
+    }
+    setTimeout(() => app.exit(0), 300);
+    return { ok: true, version: res.version, restarting: true };
+  });
+}
+
+app.on('window-all-closed', () => {
+  app.quit();
+});
+
+app.on('before-quit', (e) => {
+  quitting = true;
+  if (cleanedUp || !core) return;
+  e.preventDefault();
+  void (async () => {
+    try {
+      await core.shutdown();
+    } catch (err) {
+      console.error('shutdown', err);
+    } finally {
+      cleanedUp = true;
+      app.quit();
+    }
+  })();
+});

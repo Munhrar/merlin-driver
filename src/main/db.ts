@@ -1,0 +1,257 @@
+// Cache local (SQLite via node:sqlite, embutido no Node 24 do Electron 45).
+// O canal do Telegram e a fonte da verdade; este banco e reconstruivel.
+const { DatabaseSync } = require('node:sqlite');
+
+export interface FileRow {
+  id: string;
+  path: string;
+  size: number;
+  sha256: string;
+  mtime: number;
+  parts: number;
+  complete: number;
+  headMsgId: number;
+}
+
+export interface PartRow {
+  fileId: string;
+  idx: number;
+  size: number;
+  sha256: string;
+  msgId: number;
+  docId: string;
+  accessHash: string;
+  fileRef: string;
+  dcId: number;
+  kind: 'doc' | 'photo';
+  thumb: string;
+  src: 'main' | 'idx';
+}
+
+export interface HeadInput {
+  id: string;
+  path: string;
+  size: number;
+  sha256: string;
+  mtime: number;
+  parts: number;
+  headMsgId: number;
+}
+
+export interface PartInput {
+  fileId: string;
+  idx: number;
+  size: number;
+  sha256: string;
+  msgId: number;
+  docId: string;
+  accessHash: string;
+  fileRef: string;
+  dcId: number;
+  kind?: 'doc' | 'photo';
+  thumb?: string;
+  src?: 'main' | 'idx';
+}
+
+export class IndexDb {
+  private db: any;
+
+  constructor(file: string) {
+    this.db = new DatabaseSync(file);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS files (
+        id TEXT PRIMARY KEY,
+        path TEXT UNIQUE NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        mtime INTEGER NOT NULL,
+        parts INTEGER NOT NULL,
+        complete INTEGER NOT NULL DEFAULT 0,
+        head_msg_id INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS parts (
+        file_id TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        msg_id INTEGER NOT NULL,
+        doc_id TEXT NOT NULL,
+        access_hash TEXT NOT NULL,
+        file_ref TEXT NOT NULL,
+        dc_id INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'doc',
+        thumb TEXT NOT NULL DEFAULT '',
+        src TEXT NOT NULL DEFAULT 'main',
+        PRIMARY KEY (file_id, idx)
+      );
+    `);
+    // migracao de bancos criados na v1.1 (sem kind/thumb/src)
+    const cols = new Set<string>(this.db.prepare('PRAGMA table_info(parts)').all().map((r: any) => String(r.name)));
+    if (!cols.has('kind')) this.db.exec("ALTER TABLE parts ADD COLUMN kind TEXT NOT NULL DEFAULT 'doc'");
+    if (!cols.has('thumb')) this.db.exec("ALTER TABLE parts ADD COLUMN thumb TEXT NOT NULL DEFAULT ''");
+    if (!cols.has('src')) this.db.exec("ALTER TABLE parts ADD COLUMN src TEXT NOT NULL DEFAULT 'main'");
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignora
+    }
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key);
+    return row ? String(row.value) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  private isComplete(fileId: string, parts: number): boolean {
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM parts WHERE file_id = ? AND idx >= 0 AND idx < ?').get(fileId, parts);
+    return row && Number(row.c) === parts;
+  }
+
+  upsertPart(p: PartInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO parts (file_id, idx, size, sha256, msg_id, doc_id, access_hash, file_ref, dc_id, kind, thumb, src)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(file_id, idx) DO UPDATE SET
+           size = excluded.size, sha256 = excluded.sha256, msg_id = excluded.msg_id,
+           doc_id = excluded.doc_id, access_hash = excluded.access_hash,
+           file_ref = excluded.file_ref, dc_id = excluded.dc_id,
+           kind = excluded.kind, thumb = excluded.thumb, src = excluded.src`,
+      )
+      .run(p.fileId, p.idx, p.size, p.sha256, p.msgId, p.docId, p.accessHash, p.fileRef, p.dcId, p.kind || 'doc', p.thumb || '', p.src || 'main');
+    const f = this.db.prepare('SELECT parts FROM files WHERE id = ?').get(p.fileId);
+    if (f && this.isComplete(p.fileId, Number(f.parts))) {
+      this.db.prepare('UPDATE files SET complete = 1 WHERE id = ?').run(p.fileId);
+    }
+  }
+
+  // Insere/atualiza o cabecalho. Se ja existir outro arquivo com o mesmo caminho, o antigo e removido
+  // (o mais recente vence). Devolve o id antigo substituido, se houver.
+  upsertHead(h: HeadInput): { oldId: string | null; complete: boolean } {
+    const existing = this.db.prepare('SELECT id FROM files WHERE path = ?').get(h.path);
+    let oldId: string | null = null;
+    if (existing && String(existing.id) !== h.id) {
+      oldId = String(existing.id);
+      this.db.prepare('DELETE FROM parts WHERE file_id = ?').run(oldId);
+      this.db.prepare('DELETE FROM files WHERE id = ?').run(oldId);
+    }
+    const complete = this.isComplete(h.id, h.parts) ? 1 : 0;
+    this.db
+      .prepare(
+        `INSERT INTO files (id, path, size, sha256, mtime, parts, complete, head_msg_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           path = excluded.path, size = excluded.size, sha256 = excluded.sha256,
+           mtime = excluded.mtime, parts = excluded.parts, complete = excluded.complete,
+           head_msg_id = excluded.head_msg_id`,
+      )
+      .run(h.id, h.path, h.size, h.sha256, h.mtime, h.parts, complete, h.headMsgId);
+    return { oldId, complete };
+  }
+
+  // Renomeacao logica: muda o caminho no indice (a persistencia no Telegram e feita
+  // pelo core com um registro k:"r" no canal de indice).
+  renameFile(id: string, newPath: string): void {
+    this.db.prepare('UPDATE files SET path = ? WHERE id = ?').run(newPath, id);
+  }
+
+  removeFile(id: string): void {
+    this.db.prepare('DELETE FROM parts WHERE file_id = ?').run(id);
+    this.db.prepare('DELETE FROM files WHERE id = ?').run(id);
+  }
+
+  getFileByPath(path: string): FileRow | null {
+    const row = this.db.prepare('SELECT * FROM files WHERE path = ?').get(path);
+    return row ? this.mapFile(row) : null;
+  }
+
+  getFileById(id: string): FileRow | null {
+    const row = this.db.prepare('SELECT * FROM files WHERE id = ?').get(id);
+    return row ? this.mapFile(row) : null;
+  }
+
+  private mapFile(row: any): FileRow {
+    return {
+      id: String(row.id),
+      path: String(row.path),
+      size: Number(row.size),
+      sha256: String(row.sha256),
+      mtime: Number(row.mtime),
+      parts: Number(row.parts),
+      complete: Number(row.complete),
+      headMsgId: Number(row.head_msg_id),
+    };
+  }
+
+  listCompleteFiles(): FileRow[] {
+    return this.db
+      .prepare('SELECT * FROM files WHERE complete = 1 ORDER BY path COLLATE NOCASE')
+      .all()
+      .map((r: any) => this.mapFile(r));
+  }
+
+  getPartByMsgId(msgId: number, src: 'main' | 'idx'): PartRow | null {
+    const r: any = this.db
+      .prepare('SELECT * FROM parts WHERE msg_id = ? AND src = ? ORDER BY idx LIMIT 1')
+      .get(msgId, src);
+    if (!r) return null;
+    return {
+      fileId: String(r.file_id),
+      idx: Number(r.idx),
+      size: Number(r.size),
+      sha256: String(r.sha256),
+      msgId: Number(r.msg_id),
+      docId: String(r.doc_id),
+      accessHash: String(r.access_hash),
+      fileRef: String(r.file_ref),
+      dcId: Number(r.dc_id),
+      kind: r.kind === 'photo' ? 'photo' : 'doc',
+      thumb: String(r.thumb || ''),
+      src: r.src === 'idx' ? 'idx' : 'main',
+    };
+  }
+
+  getParts(fileId: string): PartRow[] {
+    return this.db
+      .prepare('SELECT * FROM parts WHERE file_id = ? ORDER BY idx')
+      .all(fileId)
+      .map((r: any) => ({
+        fileId: String(r.file_id),
+        idx: Number(r.idx),
+        size: Number(r.size),
+        sha256: String(r.sha256),
+        msgId: Number(r.msg_id),
+        docId: String(r.doc_id),
+        accessHash: String(r.access_hash),
+        fileRef: String(r.file_ref),
+        dcId: Number(r.dc_id),
+        kind: r.kind === 'photo' ? 'photo' : 'doc',
+        thumb: String(r.thumb || ''),
+        src: r.src === 'idx' ? 'idx' : 'main',
+      }));
+  }
+
+  updatePartLocation(fileId: string, idx: number, loc: { accessHash?: string; fileRef: string; docId?: string; dcId?: number; thumb?: string; kind?: 'doc' | 'photo' }): void {
+    if (loc.fileRef !== undefined) this.db.prepare('UPDATE parts SET file_ref = ? WHERE file_id = ? AND idx = ?').run(loc.fileRef, fileId, idx);
+    if (loc.accessHash !== undefined) this.db.prepare('UPDATE parts SET access_hash = ? WHERE file_id = ? AND idx = ?').run(loc.accessHash, fileId, idx);
+    if (loc.docId !== undefined) this.db.prepare('UPDATE parts SET doc_id = ? WHERE file_id = ? AND idx = ?').run(loc.docId, fileId, idx);
+    if (loc.dcId !== undefined) this.db.prepare('UPDATE parts SET dc_id = ? WHERE file_id = ? AND idx = ?').run(loc.dcId, fileId, idx);
+    if (loc.thumb !== undefined) this.db.prepare('UPDATE parts SET thumb = ? WHERE file_id = ? AND idx = ?').run(loc.thumb, fileId, idx);
+    if (loc.kind !== undefined) this.db.prepare('UPDATE parts SET kind = ? WHERE file_id = ? AND idx = ?').run(loc.kind, fileId, idx);
+  }
+
+  clearIndex(): void {
+    this.db.exec("DELETE FROM parts; DELETE FROM files; DELETE FROM meta WHERE key IN ('cursor','idxCursor','updateManifest','manifestMsgId');");
+    this.setMeta('cursor', '0');
+    if (this.getMeta('idxCursor') !== null) this.setMeta('idxCursor', '0');
+  }
+}

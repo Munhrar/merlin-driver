@@ -6,8 +6,12 @@
 import { basename } from 'node:path';
 
 export const UPDATE_AREA = '.updates/windows';
+export type UpdateApp = 'windows' | 'linux';
+export function updateAreaFor(app: UpdateApp): string {
+  return `.updates/${app}`;
+}
 
-export type InstallerKind = 'nsis' | 'msi';
+export type InstallerKind = 'nsis' | 'msi' | 'appimage' | 'deb';
 
 export interface UpdateFileEntry {
   kind: InstallerKind;
@@ -20,7 +24,7 @@ export interface UpdateFileEntry {
 export interface UpdateManifest {
   v: 1;
   k: 'u';
-  app: 'windows';
+  app: UpdateApp;
   ver: string;
   at: number;
   notes: string;
@@ -30,7 +34,8 @@ export interface UpdateManifest {
 const RE_VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const RE_SHA = /^[0-9a-f]{64}$/i;
 const RE_FID = /^[0-9a-f]{16}$/i;
-const RE_INSTALLER = /^MerlinDriver-Setup-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\.(exe|msi)$/i;
+const RE_INSTALLER_WIN = /^MerlinDriver-Setup-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\.(exe|msi)$/i;
+const RE_INSTALLER_LINUX = /^MerlinDriver-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\.(AppImage|deb)$/;
 
 export function isInternalPath(rel: string): boolean {
   const first = String(rel || '').replace(/\\/g, '/').split('/')[0] || '';
@@ -72,17 +77,20 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-export function parseInstallerName(fileName: string): { version: string; kind: InstallerKind; name: string } | null {
+export function parseInstallerName(fileName: string): { version: string; kind: InstallerKind; name: string; app: UpdateApp } | null {
   const name = basename(String(fileName || '').replace(/\\/g, '/'));
-  const m = RE_INSTALLER.exec(name);
-  if (!m) return null;
-  return { version: m[1], kind: m[2].toLowerCase() === 'msi' ? 'msi' : 'nsis', name };
+  const win = RE_INSTALLER_WIN.exec(name);
+  if (win) return { version: win[1], kind: win[2].toLowerCase() === 'msi' ? 'msi' : 'nsis', name, app: 'windows' };
+  const lin = RE_INSTALLER_LINUX.exec(name);
+  if (lin) return { version: lin[1], kind: lin[2] === 'deb' ? 'deb' : 'appimage', name, app: 'linux' };
+  return null;
 }
 
 // Valida e normaliza o objeto JSON do manifesto (mensagem de texto no canal).
 export function parseUpdateManifest(obj: any): UpdateManifest | null {
   if (!obj || typeof obj !== 'object') return null;
-  if (Number(obj.v) !== 1 || obj.k !== 'u' || obj.app !== 'windows') return null;
+  if (Number(obj.v) !== 1 || obj.k !== 'u' || (obj.app !== 'windows' && obj.app !== 'linux')) return null;
+  const app = obj.app as UpdateApp;
   const ver = String(obj.ver || '');
   if (!isValidVersion(ver)) return null;
   const at = Number(obj.at);
@@ -92,26 +100,26 @@ export function parseUpdateManifest(obj: any): UpdateManifest | null {
   const seen = new Set<InstallerKind>();
   for (const raw of obj.files) {
     if (!raw || typeof raw !== 'object') return null;
-    const kind = raw.kind === 'nsis' || raw.kind === 'msi' ? raw.kind : null;
+    const kind = raw.kind === 'nsis' || raw.kind === 'msi' || raw.kind === 'appimage' || raw.kind === 'deb' ? raw.kind : null;
     if (!kind || seen.has(kind)) return null;
     const fid = String(raw.fid || '');
     const name = String(raw.name || '');
     const size = Number(raw.size);
     const sha256 = String(raw.sha256 || '');
     if (!RE_FID.test(fid)) return null;
-    if (!name || name !== basename(name) || !RE_INSTALLER.test(name)) return null;
+    if (!name || name !== basename(name)) return null;
     if (!Number.isInteger(size) || size <= 0) return null;
     if (!RE_SHA.test(sha256)) return null;
     const parsed = parseInstallerName(name);
-    if (!parsed || parsed.version !== ver) return null;
-    if ((parsed.kind === 'msi') !== (kind === 'msi')) return null;
+    if (!parsed || parsed.version !== ver || parsed.app !== app) return null;
+    if (parsed.kind !== kind) return null;
     seen.add(kind);
     files.push({ kind, fid: fid.toLowerCase(), name, size, sha256: sha256.toLowerCase() });
   }
   return {
     v: 1,
     k: 'u',
-    app: 'windows',
+    app,
     ver,
     at: Number.isFinite(at) ? Math.floor(at) : 0,
     notes,
@@ -119,8 +127,8 @@ export function parseUpdateManifest(obj: any): UpdateManifest | null {
   };
 }
 
-export function updateFilePath(version: string, fileName: string): string {
-  return `${UPDATE_AREA}/${version}/${basename(fileName)}`;
+export function updateFilePath(version: string, fileName: string, app: UpdateApp = 'windows'): string {
+  return `${updateAreaFor(app)}/${version}/${basename(fileName)}`;
 }
 
 // ---------- autoatualizacao silenciosa: decisao pura (testavel) ----------
@@ -176,9 +184,17 @@ export function isProtectedUserPath(p: string, userDataDir: string, rootPath: st
   return base === 'session.bin' || base === 'settings.json' || base === 'index.db';
 }
 export function isSafeTempInstallerPath(p: string, userDataDir: string): boolean {
+  if (!parseInstallerName(p)) return false;
+  const raw = String(p || '');
+  if (raw.startsWith('/')) {
+    // Linux: <userData>/updates/<arquivo>, sem sair da pasta temporaria
+    const parent = raw.replace(/\/[^/]*$/, '');
+    const updatesDir = String(userDataDir || '').replace(/\/+$/, '') + '/updates';
+    return parent === updatesDir;
+  }
   const updatesDir = normalizeWinPath(userDataDir) + '\\updates';
-  const parent = normalizeWinPath(String(p || '').replace(/[/\\][^/\\]*$/, ''));
-  return parent === updatesDir && !!parseInstallerName(p);
+  const parent = normalizeWinPath(raw.replace(/[/\\][^/\\]*$/, ''));
+  return parent === updatesDir;
 }
 
 function psQuote(s: string): string {
@@ -289,4 +305,74 @@ export function buildWindowsInstallerScript(o: InstallerLaunchOptions): string {
     `}`,
   ];
   return lines.join('; ');
+}
+
+// ---------- atualizacao no Linux (AppImage) ----------
+function shQuote(s: string): string {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+export interface AppImageLaunchOptions {
+  installer: string; // novo AppImage baixado em <userData>/updates (ja conferido por SHA-256)
+  version: string;
+  currentAppImage: string; // caminho do AppImage em execucao (env APPIMAGE)
+  pid: number;
+  userDataDir: string; // ~/.config/Merlin Driver (login/settings/indice: nunca tocar)
+  rootPath: string | null; // pasta sincronizada: nunca tocar
+  background: boolean;
+}
+
+// Script sh que, depois que o app fechar:
+// 1) espera o processo principal sair (fechamento gracioso ja pedido) e, se travar,
+//    encerra SOMENTE esse PID;
+// 2) copia o novo AppImage para um temporario NA MESMA pasta do atual, marca executavel
+//    e faz rename por cima do antigo (substituicao atomica: a velha e apagada, sem
+//    janela em que nao exista programa);
+// 3) apaga o download temporario, grava update-result.json e reabre a nova versao.
+// Se a pasta do AppImage nao for gravavel (ex.: instalado em /opt sem permissao),
+// nada e substituido: grava o erro, reabre a versao atual e o app avisa o usuario.
+// Nunca toca ~/.config/Merlin Driver (session.bin/settings.json/index.db) nem a
+// pasta sincronizada.
+export function buildLinuxAppImageScript(o: AppImageLaunchOptions): string {
+  if (!isSafeTempInstallerPath(o.installer, o.userDataDir)) {
+    throw new Error('AppImage novo fora da pasta temporaria de atualizacoes; recusando executar.');
+  }
+  const cur = String(o.currentAppImage || '');
+  if (!cur.startsWith('/') || cur === '/' || !/\.AppImage$/i.test(cur)) {
+    throw new Error('O Merlin nao esta rodando como AppImage; atualizacao automatica indisponivel.');
+  }
+  const userData = String(o.userDataDir || '').replace(/\/+$/, '');
+  const root = String(o.rootPath || '').replace(/\/+$/, '');
+  const inside = (child: string, parent: string) => !!parent && (child === parent || child.startsWith(parent + '/'));
+  if (inside(cur, userData) || inside(cur, root)) {
+    throw new Error('AppImage atual dentro da area de dados do usuario; recusando substituir.');
+  }
+  const lines = [
+    '#!/bin/sh',
+    `installer=${shQuote(o.installer)}`,
+    `version=${shQuote(o.version)}`,
+    `current=${shQuote(cur)}`,
+    `userData=${shQuote(userData)}`,
+    `resultFile="$userData/updates/update-result.json"`,
+    `write_result() { printf '{"ok":%s,"version":"%s","kind":"appimage","exitCode":%s,"message":"%s","at":%s}' "$1" "$version" "$2" "$3" "$(date +%s)000" > "$resultFile" 2>/dev/null; }`,
+    // espera o app fechar sozinho (ate ~20s); se travar, encerra somente o PID dele
+    `i=0; while kill -0 ${Math.floor(o.pid)} 2>/dev/null && [ $i -lt 40 ]; do sleep 0.5; i=$((i+1)); done`,
+    `if kill -0 ${Math.floor(o.pid)} 2>/dev/null; then kill ${Math.floor(o.pid)} 2>/dev/null; sleep 2; kill -9 ${Math.floor(o.pid)} 2>/dev/null; fi`,
+    `ok=0; code=1; msg='Nao foi possivel substituir o AppImage; a versao atual foi mantida.'`,
+    `dir=$(dirname "$current")`,
+    `tmp="$dir/.merlin-update-$$.AppImage"`,
+    `if [ -w "$dir" ] && [ -f "$installer" ]; then`,
+    `  if cp "$installer" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$current"; then`,
+    `    ok=1; code=0; msg='Atualizacao instalada; AppImage anterior substituido.'`,
+    `  else rm -f "$tmp"; fi`,
+    `fi`,
+    // apaga somente o download temporario dentro de <userData>/updates
+    `case "$installer" in "$userData/updates/"*) rm -f "$installer" ;; esac`,
+    `if [ $ok -eq 1 ]; then write_result true 0 "$msg"; else write_result false 1 "$msg"; fi`,
+    `sleep 0.4`,
+    o.background
+      ? `nohup "$current" --background >/dev/null 2>&1 &`
+      : `nohup "$current" >/dev/null 2>&1 &`,
+  ];
+  return lines.join('\n') + '\n';
 }

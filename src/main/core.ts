@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import QRCode from 'qrcode';
 import { CfBridge, type FetchRequest, type PlaceholderItem, type PlaceholderStat } from './cf';
 import {
-  clearSession, loadApiConfig, loadSession, loadSettings, saveSession, saveSettings, userDataDir,
+  clearSession, loadApiConfig, loadSession, loadSettings, saveSession, saveSettings, sessionStorageSecure, userDataDir,
   type ApiConfig, type Settings,
 } from './config';
 import { IndexDb, type FileRow, type PartRow } from './db';
@@ -20,8 +20,9 @@ import {
 import { CATEGORY_ORDER, categoryForFile, categoryPathForFile, categoryRank, isCategoryName } from './categorize';
 import {
   compareVersions, decideAutoUpdate, isInternalPath, parseInstallerName, parseUpdateManifest, updateFilePath,
-  type InstallerKind, type UpdateFileEntry, type UpdateManifest,
+  type InstallerKind, type UpdateApp, type UpdateFileEntry, type UpdateManifest,
 } from './update';
+import { IS_LINUX, IS_WINDOWS, PLATFORM, currentAppImagePath, validateLinuxRootPath } from './platform';
 import {
   deriveRelPath, fallbackDocName, makeFileMetaRecord, parseFileMetaRecord, parseLegacyMeta,
   sanitizeFileName, type FileMetaRecord,
@@ -125,6 +126,8 @@ export interface PreparedUpdate {
 
 export interface UiState {
   version: string;
+  platform: 'windows' | 'linux' | 'other';
+  sessionSecure: boolean;
   apiConfigured: boolean;
   apiError: string;
   loggedIn: boolean;
@@ -135,6 +138,7 @@ export interface UiState {
   helperReady: boolean;
   helperError: string;
   syncing: boolean;
+  syncingManual: boolean;
   syncError: string;
   files: FileView[];
   folders: FolderView[];
@@ -229,6 +233,28 @@ async function walkFiles(dir: string, prefix = ''): Promise<Array<{ abs: string;
 }
 
 export async function validateRootFolder(dir: string): Promise<{ ok: boolean; message?: string }> {
+  if (IS_LINUX) {
+    const v = validateLinuxRootPath(dir);
+    if (!v.ok) return v;
+    // precisa conseguir criar/escrever: sobe ate o primeiro ancestral existente
+    let cur = resolve(dir);
+    for (;;) {
+      try {
+        const st = await fsp.stat(cur);
+        if (!st.isDirectory()) return { ok: false, message: `${cur} não é uma pasta.` };
+        await fsp.access(cur, 2); // W_OK
+        return { ok: true };
+      } catch (e: any) {
+        if (e?.code === 'ENOENT') {
+          const parent = dirname(cur);
+          if (parent === cur) return { ok: false, message: 'Pasta inválida.' };
+          cur = parent;
+          continue;
+        }
+        return { ok: false, message: `Sem permissão de escrita em ${cur}. Escolha uma pasta na sua área de usuário.` };
+      }
+    }
+  }
   if (!dir || dir.startsWith('\\\\') || dir.startsWith('//')) {
     return { ok: false, message: 'Escolha uma pasta em um disco local (ex.: C:\\, F:\\, G:\\). Caminhos de rede não são suportados.' };
   }
@@ -271,10 +297,12 @@ export class MerlinCore {
   helperReady = false;
   helperError = '';
   syncing = false;
+  syncingManual = false;
   syncError = '';
   private stopping = false;
   private syncPromise: Promise<void> | null = null;
   private syncQueued = false;
+  private syncQueuedManual = false;
   private activeFetches = new Map<number, ActiveFetch>();
   private needsRecreate = new Set<string>();
   private emitFn: (evt: CoreEvent) => void = () => undefined;
@@ -320,6 +348,7 @@ export class MerlinCore {
 
   // fila de hidratacao (manter neste dispositivo)
   private hydrateQueue: string[] = [];
+  private linuxDownloads = new Map<string, { done: number; total: number }>();
   private hydrateActive = 0;
   // unidade virtual no Explorer e sincronizacao periodica (arquivos enviados pelo Telegram)
   private driveInfo: VirtualDriveInfo | null = null;
@@ -426,6 +455,22 @@ export class MerlinCore {
   private async ensureHelper(): Promise<void> {
     const root = this.settings.rootPath;
     if (!root) throw new Error('Escolha a pasta do Merlin Driver antes de sincronizar.');
+    if (!IS_WINDOWS) {
+      // Linux: sem CfAPI/helper. "helperReady" significa pasta sincronizada acessivel;
+      // os arquivos sao comuns no disco (baixados sob demanda pelo app/painel).
+      try {
+        await fsp.mkdir(root, { recursive: true });
+        this.helperReady = true;
+        this.helperError = '';
+      } catch (e: any) {
+        this.helperReady = false;
+        this.helperError = `A pasta ${root} não está acessível (${e.code || e.message || e}).`;
+        this.emit({ type: 'state' });
+        throw new Error(this.helperError);
+      }
+      this.emit({ type: 'state' });
+      return;
+    }
     if (this.cf.ready && this.cf.root.toLowerCase() === root.toLowerCase()) {
       this.helperReady = true;
       return;
@@ -648,11 +693,10 @@ export class MerlinCore {
         // manifesto falso: '1' tem SHA-256 valido para bytes zero; 'bad' forca erro de integridade
         const fakeSize = 300000;
         const zeroSha = createHash('sha256').update(Buffer.alloc(fakeSize)).digest('hex');
-        const manifest = {
-          v: 1, k: 'u', app: 'windows', ver: '9.9.9', at: now, notes: '',
-          files: [{ kind: 'nsis', fid: 'd0d0d0d0d0d0d0d0', name: 'MerlinDriver-Setup-9.9.9.exe', size: fakeSize, sha256: updMode === 'bad' ? '0'.repeat(64) : zeroSha }],
-        };
-        this.db.setMeta('updateManifest', JSON.stringify(manifest));
+        const manifest = IS_LINUX
+          ? { v: 1, k: 'u', app: 'linux', ver: '9.9.9', at: now, notes: '', files: [{ kind: 'appimage', fid: 'd0d0d0d0d0d0d0d0', name: 'MerlinDriver-9.9.9.AppImage', size: fakeSize, sha256: updMode === 'bad' ? '0'.repeat(64) : zeroSha }] }
+          : { v: 1, k: 'u', app: 'windows', ver: '9.9.9', at: now, notes: '', files: [{ kind: 'nsis', fid: 'd0d0d0d0d0d0d0d0', name: 'MerlinDriver-Setup-9.9.9.exe', size: fakeSize, sha256: updMode === 'bad' ? '0'.repeat(64) : zeroSha }] };
+        this.db.setMeta(`updateManifest:${manifest.app}`, JSON.stringify(manifest));
       }
       this.db.setMeta('layout', '2');
     }
@@ -672,9 +716,9 @@ export class MerlinCore {
     try {
       saveSession(this.tg.sessionString);
     } catch (e: any) {
-      // sem o cofre do Windows a sessao vale so ate fechar o app
+      // sem o cofre do sistema a sessao vale so ate fechar o app
       this.log('Aviso ao salvar sessao: ' + String(e?.message || e));
-      this.emit({ type: 'toast', kind: 'error', message: 'Login ok, mas a sessão não pôde ser guardada no cofre do Windows. Você terá que entrar de novo ao reabrir.' });
+      this.emit({ type: 'toast', kind: 'error', message: 'Login ok, mas a sessão não pôde ser guardada no cofre do sistema. Você terá que entrar de novo ao reabrir.' });
     }
     this.loggedIn = true;
     this.user = user;
@@ -949,6 +993,12 @@ export class MerlinCore {
       this.emit({ type: 'state' });
       return { letter: this.settings.driveLetter || '', root: '', label: 'Merlin Driver', mounted: false, persistent: false };
     }
+    if (!IS_WINDOWS) {
+      // Linux: nao ha unidade virtual; o "abrir" aponta para a pasta sincronizada.
+      this.driveInfo = { letter: '', root, label: 'Merlin Driver', mounted: true, persistent: true };
+      this.emit({ type: 'state' });
+      return this.driveInfo;
+    }
     if (this.devMock) {
       this.driveInfo = inspectVirtualDrive(root, this.settings.driveLetter || '');
       this.emit({ type: 'state' });
@@ -973,7 +1023,7 @@ export class MerlinCore {
       await this.mountVirtualDrive();
     }
     const root = this.driveInfo?.root;
-    if (!root) return { ok: false, message: this.driveInfo?.error || 'Unidade virtual não está montada.' };
+    if (!root) return { ok: false, message: this.driveInfo?.error || (IS_LINUX ? 'Escolha a pasta do Merlin Driver primeiro.' : 'Unidade virtual não está montada.') };
     const err = await shell.openPath(root);
     if (err) return { ok: false, message: err };
     return { ok: true };
@@ -1006,9 +1056,10 @@ export class MerlinCore {
       return { ok: false, message: 'Não foi possível criar a pasta: ' + (e.message || e) };
     }
     const old = this.settings.rootPath;
-    if (old && old.toLowerCase() !== target.toLowerCase()) {
+    const sameRoot = !!old && (IS_WINDOWS ? old.toLowerCase() === target.toLowerCase() : old === target);
+    if (old && !sameRoot) {
       try {
-        if (this.cf.ready || this.cf.root) await this.cf.unregister();
+        if (IS_WINDOWS && (this.cf.ready || this.cf.root)) await this.cf.unregister();
       } catch {
         // ignora
       }
@@ -1169,10 +1220,12 @@ export class MerlinCore {
     for (const oldPath of oldPaths) {
       const newRel = categoryPathForFile(basename(oldPath));
       if (newRel === oldPath) continue;
-      try {
-        await this.cf.remove(oldPath);
-      } catch {
-        // placeholder pode nao existir
+      if (IS_WINDOWS) {
+        try {
+          await this.cf.remove(oldPath);
+        } catch {
+          // placeholder pode nao existir
+        }
       }
     }
     const oldDirs = new Set<string>();
@@ -1188,10 +1241,12 @@ export class MerlinCore {
     const sortedDirs = Array.from(oldDirs).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
     for (const d of sortedDirs) {
       if (d.split('/').length === 1 && isCategoryName(d)) continue;
-      try {
-        await this.cf.remove(d);
-      } catch {
-        // diretorio pode conter arquivos nao gerenciados ou nao existir
+      if (IS_WINDOWS) {
+        try {
+          await this.cf.remove(d);
+        } catch {
+          // diretorio pode conter arquivos nao gerenciados ou nao existir
+        }
       }
     }
     this.db.clearIndex();
@@ -1239,10 +1294,11 @@ export class MerlinCore {
       if (obj.k === 'u') {
         const manifest = parseUpdateManifest(obj);
         if (manifest) {
-          this.db.setMeta('updateManifest', JSON.stringify(manifest));
-          this.db.setMeta('manifestMsgId', String(m.id));
-          this.manifestMsgId = m.id;
-          this.log(`Atualização publicada no canal: v${manifest.ver}`);
+          // um manifesto por sistema: publicar o Linux nao apaga o do Windows e vice-versa
+          this.db.setMeta(`updateManifest:${manifest.app}`, JSON.stringify(manifest));
+          this.db.setMeta(`manifestMsgId:${manifest.app}`, String(m.id));
+          if (manifest.app === PLATFORM) this.manifestMsgId = m.id;
+          this.log(`Atualização ${manifest.app} publicada no canal: v${manifest.ver}`);
         }
       } else if (obj.k === 'r' && obj.v === 2 && typeof obj.id === 'string' && typeof obj.p === 'string') {
         // renomeacao/lixeira/restauracao logica persistida no canal de indice
@@ -1344,13 +1400,19 @@ export class MerlinCore {
     }
   }
 
-  async syncNow(): Promise<void> {
+  async syncNow(manual = false): Promise<void> {
     if (!this.loggedIn || (!this.tg && !this.devMock)) return;
     if (this.syncPromise) {
       this.syncQueued = true;
+      if (manual) this.syncQueuedManual = true;
+      if (manual && !this.syncingManual) {
+        this.syncingManual = true;
+        this.emit({ type: 'state' });
+      }
       return this.syncPromise;
     }
     this.syncing = true;
+    this.syncingManual = manual;
     this.syncError = '';
     this.emit({ type: 'state' });
     this.syncPromise = (async () => {
@@ -1361,6 +1423,7 @@ export class MerlinCore {
         this.log('sync: ' + this.syncError);
       } finally {
         this.syncing = false;
+        this.syncingManual = false;
         this.syncPromise = null;
         this.emit({ type: 'state' });
       }
@@ -1372,7 +1435,9 @@ export class MerlinCore {
     void this.maybeAutoUpdate('sync');
     if (this.syncQueued) {
       this.syncQueued = false;
-      await this.syncNow();
+      const queuedManual = this.syncQueuedManual;
+      this.syncQueuedManual = false;
+      await this.syncNow(queuedManual);
     }
   }
 
@@ -1449,6 +1514,7 @@ export class MerlinCore {
   }
 
   private async reconcile(): Promise<void> {
+    if (!IS_WINDOWS) return this.reconcileLocal();
     if (!this.cf.ready || !this.settings.rootPath) return;
     const root = this.settings.rootPath;
     // arquivos internos (.updates/...) existem no indice para o atualizador, mas nunca viram placeholders
@@ -1554,6 +1620,116 @@ export class MerlinCore {
       } catch {
         // ignora
       }
+    }
+  }
+
+  // Linux: pasta sincronizada comum, sem placeholder nativo (FUSE e etapa futura).
+  // Cria as pastas de categoria, mantem copias locais ja baixadas, baixa os fixados
+  // e remove copias de pastas desmarcadas/arquivos que sairam do indice. Arquivo nao
+  // baixado simplesmente nao existe no disco: baixa pelo app (abrir/fixar) ou painel.
+  private async reconcileLocal(): Promise<void> {
+    const root = this.settings.rootPath;
+    if (!root || !this.helperReady) return;
+    const all = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path));
+    const present = new Set(all.map((f) => f.path));
+    const beforePin = this.settings.pinned.length;
+    this.settings.pinned = this.settings.pinned.filter((x) => present.has(x));
+    if (this.settings.pinned.length !== beforePin) saveSettings(this.settings);
+    for (const folder of this.settings.disabledFolders) {
+      const full = safeJoin(root, folder);
+      if (full && existsSync(full)) await fsp.rm(full, { recursive: true, force: true }).catch(() => undefined);
+    }
+    const desired = all.filter((f) => this.isEnabled(f.path));
+    const desiredPaths = new Set(desired.map((f) => f.path));
+    for (const rel of Array.from(this.needsRecreate)) {
+      const full = safeJoin(root, rel);
+      if (full) await fsp.unlink(full).catch(() => undefined);
+      this.needsRecreate.delete(rel);
+    }
+    for (const f of all) {
+      if (desiredPaths.has(f.path)) continue;
+      if (topFolderOf(f.path) && this.settings.disabledFolders.includes(topFolderOf(f.path))) continue;
+      const full = safeJoin(root, f.path);
+      if (full) await fsp.unlink(full).catch(() => undefined);
+    }
+    const dirs = new Set<string>();
+    for (const f of desired) {
+      const segs = f.path.split('/');
+      segs.pop();
+      let acc = '';
+      for (const seg of segs) { acc = acc ? acc + '/' + seg : seg; dirs.add(acc); }
+    }
+    for (const d of dirs) {
+      const full = safeJoin(root, d);
+      if (full) await fsp.mkdir(full, { recursive: true }).catch(() => undefined);
+    }
+    for (const f of desired) {
+      const full = safeJoin(root, f.path);
+      if (!full) continue;
+      let lst: Stats | null = null;
+      try { lst = await fsp.lstat(full); } catch { lst = null; }
+      if (lst && !lst.isFile()) {
+        await fsp.rm(full, { recursive: true, force: true }).catch(() => undefined);
+        lst = null;
+      }
+      if (lst && lst.size !== f.size && !this.linuxDownloads.has(f.path)) {
+        // copia parcial/corrompida ou substituida no canal: remove; fixado baixa de novo
+        await fsp.unlink(full).catch(() => undefined);
+        lst = null;
+      }
+      if (!lst && this.settings.pinned.includes(f.path)) this.queueLinuxDownload(f.path);
+    }
+  }
+
+  private queueLinuxDownload(rel: string): void {
+    if (this.linuxDownloads.has(rel) || this.hydrateQueue.includes(rel)) return;
+    this.hydrateQueue.push(rel);
+    this.hydratePump();
+  }
+
+  // Baixa o arquivo inteiro para a pasta sincronizada (temporario + rename atomico).
+  async downloadFileToDisk(relRaw: string): Promise<{ ok: boolean; message?: string }> {
+    const rel = normalizeRel(relRaw);
+    const file = this.db.getFileByPath(rel);
+    const root = this.settings.rootPath;
+    if (!file || !root) return { ok: false, message: 'Arquivo não encontrado no índice.' };
+    const full = safeJoin(root, rel);
+    if (!full) return { ok: false, message: 'Caminho inválido.' };
+    try {
+      const st = await fsp.stat(full).catch(() => null);
+      if (st && st.isFile() && st.size === file.size) return { ok: true };
+      await fsp.mkdir(dirname(full), { recursive: true });
+      const tmp = join(dirname(full), `.merlin-download-${randomBytes(6).toString('hex')}.part`);
+      const prog = { done: 0, total: file.size };
+      this.linuxDownloads.set(rel, prog);
+      this.emit({ type: 'state' });
+      const fh = await fsp.open(tmp, 'w');
+      try {
+        const onChunk = async (piece: Buffer): Promise<boolean> => {
+          await fh.write(piece);
+          prog.done += piece.length;
+          this.scheduleState();
+          return true;
+        };
+        if (this.devMock) await this.streamSyntheticZeros(file.size, 0, file.size, onChunk);
+        else await this.streamFileRange(file, 0, file.size, onChunk);
+        await fh.close();
+        if (prog.done !== file.size) throw new Error('download incompleto');
+        await fsp.rename(tmp, full);
+        const when = new Date((file.mtime || Math.floor(Date.now() / 1000)) * 1000);
+        await fsp.utimes(full, when, when).catch(() => undefined);
+        this.localDone.set(rel.toLowerCase(), `${file.size}:${when.getTime()}`);
+      } catch (e) {
+        await fh.close().catch(() => undefined);
+        await fsp.rm(tmp, { force: true }).catch(() => undefined);
+        throw e;
+      } finally {
+        this.linuxDownloads.delete(rel);
+        this.emit({ type: 'state' });
+      }
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
     }
   }
 
@@ -1713,7 +1889,7 @@ export class MerlinCore {
         if (!first || topDirs.length > 0) this.emit({ type: 'state' });
       }
       if (this.devMock) return;
-      if (!this.loggedIn || !this.tg || !this.cf.ready || this.uploading || this.syncing) return;
+      if (!this.loggedIn || !this.tg || !this.helperReady || this.uploading || this.syncing) return;
 
       const allFiles = await this.collectDiskFiles(root);
       const dbLower = new Set(this.db.listCompleteFiles().map((f) => f.path.toLowerCase()));
@@ -1742,11 +1918,13 @@ export class MerlinCore {
         if ((this.localFailedUntil.get(key) || 0) > now) continue;
         // placeholder CfAPI fora do indice (ex.: arquivo apagado manualmente) nao e novidade local
         let isPlaceholder = false;
-        try {
-          const st = await this.cf.stat(relNorm);
-          if (st.exists) isPlaceholder = true;
-        } catch {
-          // se o helper nao responder, trata como arquivo local
+        if (IS_WINDOWS) {
+          try {
+            const st = await this.cf.stat(relNorm);
+            if (st.exists) isPlaceholder = true;
+          } catch {
+            // se o helper nao responder, trata como arquivo local
+          }
         }
         if (isPlaceholder) {
           this.localPending.delete(key);
@@ -1758,15 +1936,20 @@ export class MerlinCore {
       for (const k of Array.from(this.localDone.keys())) if (!seen.has(k)) this.localDone.delete(k);
       if (!ready.length) return;
 
-      this.emit({
-        type: 'toast',
-        kind: 'info',
-        message:
-          'Enviando para a nuvem do Telegram — depois do envio, apenas a cópia dentro do Merlin Driver é apagada; seu arquivo original fora daqui não é afetado. Dica: use copiar e colar para cá para manter o original (recortar e colar também funciona).',
-      });
-      this.log(
-        'Arquivo(s) do Explorer serão enviados à nuvem do Telegram; apenas a cópia dentro do Merlin Driver será apagada após o envio (copiar e colar mantém o original intacto; recortar e colar também funciona).',
-      );
+      if (IS_WINDOWS) {
+        this.emit({
+          type: 'toast',
+          kind: 'info',
+          message:
+            'Enviando para a nuvem do Telegram — depois do envio, apenas a cópia dentro do Merlin Driver é apagada; seu arquivo original fora daqui não é afetado. Dica: use copiar e colar para cá para manter o original (recortar e colar também funciona).',
+        });
+        this.log(
+          'Arquivo(s) do Explorer serão enviados à nuvem do Telegram; apenas a cópia dentro do Merlin Driver será apagada após o envio (copiar e colar mantém o original intacto; recortar e colar também funciona).',
+        );
+      } else {
+        this.emit({ type: 'toast', kind: 'info', message: 'Enviando para a nuvem do Telegram — a cópia na pasta do Merlin Driver é mantida neste computador.' });
+        this.log('Arquivo(s) da pasta serão enviados à nuvem do Telegram e a cópia local será mantida na pasta de categoria.');
+      }
       this.uploading = true;
       this.upload = null;
       this.emit({ type: 'state' });
@@ -1791,16 +1974,35 @@ export class MerlinCore {
             // categoria fica Desmarcada neste PC (sem placeholder); fora do Merlin nada muda.
             await this.importOne(cand.abs, target, i, ready.length, 'import', target);
             imported++;
-            disableAfter.add(mapped.category);
-            this.localDone.set(cand.key, `${cand.size}:${cand.mtimeMs}`);
             this.localPending.delete(cand.key);
             this.localPending.delete(target.toLowerCase());
             this.localFailedUntil.delete(cand.key);
-            try {
-              await fsp.unlink(cand.abs);
-              await this.pruneEmptyLocalDirs(dirname(cand.abs), root);
-            } catch (e: any) {
-              this.log(`Enviado ${target}, mas não foi possível remover a cópia local ${cand.rel}: ${String(e?.message || e)}`);
+            if (IS_WINDOWS) {
+              disableAfter.add(mapped.category);
+              this.localDone.set(cand.key, `${cand.size}:${cand.mtimeMs}`);
+              try {
+                await fsp.unlink(cand.abs);
+                await this.pruneEmptyLocalDirs(dirname(cand.abs), root);
+              } catch (e: any) {
+                this.log(`Enviado ${target}, mas não foi possível remover a cópia local ${cand.rel}: ${String(e?.message || e)}`);
+              }
+            } else {
+              // Linux: pasta sincronizada — a copia fica, movida para a pasta de categoria
+              const destFull = safeJoin(root, target);
+              try {
+                if (destFull && resolve(destFull) !== resolve(cand.abs)) {
+                  await fsp.mkdir(dirname(destFull), { recursive: true });
+                  await fsp.rename(cand.abs, destFull).catch(async () => {
+                    await fsp.copyFile(cand.abs, destFull);
+                    await fsp.unlink(cand.abs);
+                  });
+                  await this.pruneEmptyLocalDirs(dirname(cand.abs), root);
+                }
+                const stAfter = destFull ? await fsp.stat(destFull).catch(() => null) : null;
+                if (stAfter) this.localDone.set(target.toLowerCase(), `${stAfter.size}:${stAfter.mtimeMs}`);
+              } catch (e: any) {
+                this.log(`Enviado ${target}, mas não foi possível organizar a cópia local ${cand.rel}: ${String(e?.message || e)}`);
+              }
             }
           } catch (e: any) {
             const msg = humanError(e);
@@ -1814,7 +2016,7 @@ export class MerlinCore {
         this.upload = null;
         this.emit({ type: 'state' });
       }
-      if (imported > 0) {
+      if (imported > 0 && IS_WINDOWS) {
         // Por padrao, arquivo/pasta enviado pelo Explorer deixa a categoria Desmarcada neste PC:
         // nada de placeholder local para o que acabou de subir (fica so na nuvem do Telegram).
         let changed = false;
@@ -1827,6 +2029,9 @@ export class MerlinCore {
         }
         if (changed) saveSettings(this.settings);
         this.log(`${imported} arquivo(s) adicionado(s) pelo Explorer enviado(s) ao canal.`);
+        await this.syncNow();
+      } else if (imported > 0) {
+        this.log(`${imported} arquivo(s) adicionado(s) pela pasta enviado(s) ao canal.`);
         await this.syncNow();
       }
     } catch (e: any) {
@@ -1846,8 +2051,10 @@ export class MerlinCore {
     while (this.hydrateActive < 2 && this.hydrateQueue.length) {
       const rel = this.hydrateQueue.shift()!;
       this.hydrateActive++;
-      this.cf
-        .hydrate(rel)
+      const job = IS_WINDOWS
+        ? this.cf.hydrate(rel)
+        : this.downloadFileToDisk(rel).then((r) => { if (!r.ok) throw new Error(r.message || 'falha no download'); });
+      job
         .catch((e: any) => this.log(`hydrate ${rel}: ${e.message}`))
         .finally(() => {
           this.hydrateActive--;
@@ -1858,7 +2065,8 @@ export class MerlinCore {
   }
 
   async pinPath(relRaw: string, pinned: boolean): Promise<{ ok: boolean; message?: string; count?: number }> {
-    if (!this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
+    if (IS_WINDOWS && !this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
+    if (!this.settings.rootPath) return { ok: false, message: 'Escolha a pasta do Merlin Driver primeiro.' };
     const rel = normalizeRel(relRaw);
     const single = this.db.getFileByPath(rel);
     const targets = single ? [single] : this.filesUnder(rel);
@@ -1868,11 +2076,13 @@ export class MerlinCore {
         if (!this.settings.pinned.includes(f.path)) this.settings.pinned.push(f.path);
       }
       saveSettings(this.settings);
-      for (const f of targets) {
-        try {
-          await this.cf.setPin(f.path, true);
-        } catch (e: any) {
-          this.log(`pin ${f.path}: ${e.message}`);
+      if (IS_WINDOWS) {
+        for (const f of targets) {
+          try {
+            await this.cf.setPin(f.path, true);
+          } catch (e: any) {
+            this.log(`pin ${f.path}: ${e.message}`);
+          }
         }
       }
       // "manter neste dispositivo" tambem baixa o conteudo (em fila, 2 por vez)
@@ -1887,11 +2097,13 @@ export class MerlinCore {
     const paths = new Set(targets.map((f) => f.path));
     this.settings.pinned = this.settings.pinned.filter((p) => !paths.has(p));
     saveSettings(this.settings);
-    for (const f of targets) {
-      try {
-        await this.cf.setPin(f.path, false);
-      } catch (e: any) {
-        this.log(`unpin ${f.path}: ${e.message}`);
+    if (IS_WINDOWS) {
+      for (const f of targets) {
+        try {
+          await this.cf.setPin(f.path, false);
+        } catch (e: any) {
+          this.log(`unpin ${f.path}: ${e.message}`);
+        }
       }
     }
     this.emit({ type: 'state' });
@@ -1899,7 +2111,7 @@ export class MerlinCore {
   }
 
   async freeSpace(target: { kind: 'all' | 'file' | 'folder'; rel?: string }): Promise<{ ok: boolean; freed: number; skippedPinned: number; failed: number; message?: string }> {
-    if (!this.cf.ready) return { ok: false, freed: 0, skippedPinned: 0, failed: 0, message: 'O provedor CfAPI não está ativo.' };
+    if (IS_WINDOWS && !this.cf.ready) return { ok: false, freed: 0, skippedPinned: 0, failed: 0, message: 'O provedor CfAPI não está ativo.' };
     const all = this.db.listCompleteFiles().filter((f) => !isInternalPath(f.path) && this.isEnabled(f.path));
     let chosen: FileRow[];
     if (target.kind === 'all') chosen = all;
@@ -1920,6 +2132,14 @@ export class MerlinCore {
         continue;
       }
       try {
+        if (!IS_WINDOWS) {
+          // Linux: apaga a copia local; o arquivo continua no Telegram e baixa de novo ao abrir/fixar
+          const full = safeJoin(this.settings.rootPath || '', f.path);
+          if (!full || !existsSync(full) || this.linuxDownloads.has(f.path)) continue;
+          await fsp.unlink(full);
+          freed++;
+          continue;
+        }
         const st: PlaceholderStat = await this.cf.stat(f.path);
         if (!st.exists || st.onDisk === 0) continue;
         if (st.pinState === 1) {
@@ -1940,10 +2160,15 @@ export class MerlinCore {
 
   async openPath(relRaw: string): Promise<{ ok: boolean; message?: string }> {
     if (!this.settings.rootPath) return { ok: false, message: 'Escolha a pasta do Merlin Driver primeiro.' };
-    if (!this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
+    if (IS_WINDOWS && !this.cf.ready) return { ok: false, message: 'O provedor CfAPI não está ativo.' };
     const rel = normalizeRel(relRaw);
     const full = safeJoin(this.settings.rootPath, rel);
     if (!full) return { ok: false, message: 'Caminho inválido.' };
+    if (!IS_WINDOWS && !existsSync(full)) {
+      // Linux sem placeholder: baixa sob demanda e so entao abre no app padrao
+      const dl = await this.downloadFileToDisk(rel);
+      if (!dl.ok) return dl;
+    }
     if (!existsSync(full)) return { ok: false, message: 'O arquivo ainda não existe nesta pasta. Sincronize.' };
     const err = await shell.openPath(full);
     if (err) return { ok: false, message: err };
@@ -1970,7 +2195,7 @@ export class MerlinCore {
   }
 
   async pickImportFiles(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
-    if (!this.readyForImport()) return { ok: false, message: 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram e escolha a pasta do Merlin Driver.' : 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
     const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
       title: 'Importar arquivos para o Merlin Driver',
       buttonLabel: 'Importar',
@@ -1983,7 +2208,7 @@ export class MerlinCore {
   }
 
   async pickImportFolder(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
-    if (!this.readyForImport()) return { ok: false, message: 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram e escolha a pasta do Merlin Driver.' : 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
     const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
       title: 'Importar uma pasta inteira para o Merlin Driver',
       buttonLabel: 'Importar pasta',
@@ -2032,7 +2257,7 @@ export class MerlinCore {
   }
 
   private readyForImport(): boolean {
-    return this.loggedIn && !!this.settings.rootPath && this.cf.ready && !!this.tg;
+    return this.loggedIn && !!this.settings.rootPath && this.helperReady && !!this.tg;
   }
 
   private emitUpload(u: UploadSnapshot): void {
@@ -2156,9 +2381,14 @@ export class MerlinCore {
         await this.deleteFileMessages(old, oldParts);
         if (!internal) {
           this.needsRecreate.add(rel);
-          try {
-            await this.cf.remove(rel);
-          } catch {
+          if (IS_WINDOWS) {
+            try {
+              await this.cf.remove(rel);
+            } catch {
+              const full = safeJoin(this.settings.rootPath || '', rel);
+              if (full) await fsp.unlink(full).catch(() => undefined);
+            }
+          } else {
             const full = safeJoin(this.settings.rootPath || '', rel);
             if (full) await fsp.unlink(full).catch(() => undefined);
           }
@@ -2178,11 +2408,12 @@ export class MerlinCore {
   }
 
   // ---------- atualizacoes pelo proprio canal (.updates/windows oculto) ----------
-  private updateManifest(): UpdateManifest | null {
-    const raw = this.db.getMeta('updateManifest');
+  private updateManifest(app: UpdateApp = PLATFORM === 'linux' ? 'linux' : 'windows'): UpdateManifest | null {
+    const raw = this.db.getMeta(`updateManifest:${app}`) || (app === 'windows' ? this.db.getMeta('updateManifest') : null);
     if (!raw) return null;
     try {
-      return parseUpdateManifest(JSON.parse(raw));
+      const man = parseUpdateManifest(JSON.parse(raw));
+      return man && man.app === app ? man : null;
     } catch {
       return null;
     }
@@ -2216,6 +2447,10 @@ export class MerlinCore {
   }
 
   private pickUpdateEntry(man: UpdateManifest): UpdateFileEntry | null {
+    if (man.app === 'linux') {
+      // autoatualizacao segura so no AppImage; .deb atualiza manualmente (apt/dpkg)
+      return man.files.find((f) => f.kind === 'appimage') || null;
+    }
     const kind = this.detectInstallKind();
     if (kind) {
       const same = man.files.find((f) => f.kind === kind);
@@ -2241,7 +2476,7 @@ export class MerlinCore {
 
   private transferBusyReason(): string {
     if (this.uploading) return 'há um envio/importação em andamento';
-    if (this.activeFetches.size > 0) return 'há um download em andamento pelo Explorer';
+    if (this.activeFetches.size > 0 || this.linuxDownloads.size > 0) return IS_LINUX ? 'há um download em andamento para a pasta' : 'há um download em andamento pelo Explorer';
     if (this.hydrateActive > 0 || this.hydrateQueue.length > 0) return 'há arquivos sendo baixados para este dispositivo';
     return '';
   }
@@ -2453,7 +2688,7 @@ export class MerlinCore {
     if (!this.devMock) {
       if (!this.tg) return { ok: false, message: 'Telegram desconectado.' };
       file = this.db.getFileById(entry.fid);
-      if (!file || !file.complete || file.size !== entry.size || file.sha256.toLowerCase() !== entry.sha256.toLowerCase() || file.path !== updateFilePath(man.ver, entry.name)) {
+      if (!file || !file.complete || file.size !== entry.size || file.sha256.toLowerCase() !== entry.sha256.toLowerCase() || file.path !== updateFilePath(man.ver, entry.name, man.app)) {
         return { ok: false, message: 'O instalador da atualização ainda não está no índice local. Use Sincronizar (ou Reconstruir índice) e tente de novo.' };
       }
     }
@@ -2578,30 +2813,32 @@ export class MerlinCore {
     return res;
   }
 
-  private async inspectUpdateFile(abs: string): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; size?: number }> {
+  private async inspectUpdateFile(abs: string): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; app?: UpdateApp; size?: number }> {
     const p = resolve(String(abs || ''));
     const parsed = parseInstallerName(p);
     if (!parsed) {
-      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi (ex.: MerlinDriver-Setup-1.3.1.exe).' };
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.2.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.2.AppImage).' };
     }
     try {
       const st = await fsp.stat(p);
       if (!st.isFile() || st.size <= 0) return { ok: false, message: 'O arquivo escolhido está vazio ou não é um arquivo.' };
-      return { ok: true, path: p, name: parsed.name, version: parsed.version, kind: parsed.kind, size: st.size };
+      return { ok: true, path: p, name: parsed.name, version: parsed.version, kind: parsed.kind, app: parsed.app, size: st.size };
     } catch (e: any) {
       return { ok: false, message: 'Não foi possível ler o instalador: ' + String(e?.message || e) };
     }
   }
 
   // Abre o seletor de arquivo do instalador (a publicacao em si e feita por publishUpdate).
-  async pickUpdateFile(): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; size?: number }> {
+  async pickUpdateFile(): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; app?: UpdateApp; size?: number }> {
     if (this.devMock) return { ok: false, message: 'Publicação de atualizações indisponível no modo de desenvolvimento.' };
     if (!this.loggedIn || !this.tg) return { ok: false, message: 'Entre no Telegram primeiro.' };
     const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
       title: 'Escolha o instalador para publicar como atualização',
       buttonLabel: 'Escolher instalador',
       defaultPath: app.getPath('downloads'),
-      filters: [{ name: 'Instalador do Merlin Driver (.exe ou .msi)', extensions: ['exe', 'msi'] }],
+      filters: IS_LINUX
+        ? [{ name: 'Merlin Driver para Linux (.AppImage ou .deb)', extensions: ['AppImage', 'deb'] }]
+        : [{ name: 'Instalador do Merlin Driver (.exe ou .msi)', extensions: ['exe', 'msi'] }],
       properties: ['openFile'],
     });
     if (res.canceled || !res.filePaths[0]) return { ok: false, message: 'cancelado' };
@@ -2614,7 +2851,7 @@ export class MerlinCore {
     if (!this.loggedIn || !this.tg) return { ok: false, message: 'Entre no Telegram primeiro.' };
     if (this.uploading) return { ok: false, message: 'Já existe uma importação ou publicação em andamento.' };
     const info = await this.inspectUpdateFile(abs);
-    if (!info.ok || !info.path || !info.version || !info.kind || !info.name) {
+    if (!info.ok || !info.path || !info.version || !info.kind || !info.name || !info.app) {
       return { ok: false, message: info.message || 'Instalador inválido.' };
     }
     try {
@@ -2624,7 +2861,8 @@ export class MerlinCore {
     }
     const ver = info.version;
     const kind = info.kind;
-    const rel = updateFilePath(ver, info.name);
+    const app = info.app;
+    const rel = updateFilePath(ver, info.name, app);
     const label = `Atualização v${ver} — ${info.name}`;
     this.uploading = true;
     this.emit({ type: 'state' });
@@ -2633,19 +2871,19 @@ export class MerlinCore {
     let idxRef: { id: string; accessHash: string; title: string } | null = null;
     let newManifestMsgId = 0;
     // o id do manifesto tambem fica no SQLite para apagar o antigo depois de reiniciar o app
-    const oldManifestMsgId = this.manifestMsgId || Number(this.db.getMeta('manifestMsgId') || '0') || 0;
+    const oldManifestMsgId = Number(this.db.getMeta(`manifestMsgId:${app}`) || '0') || (app === 'windows' ? Number(this.db.getMeta('manifestMsgId') || '0') || 0 : 0);
     try {
       idxRef = await this.ensureIndexChannel(true);
       if (!idxRef) throw new Error('Não foi possível preparar o canal de índice de atualizações.');
       await this.importOne(info.path, rel, 0, 1, 'update', label);
       row = this.db.getFileByPath(rel);
       if (!row) throw new Error('O instalador não apareceu no índice local após o envio.');
-      const old = this.updateManifest();
+      const old = this.updateManifest(app);
       const keepOther = old && old.ver === ver ? old.files.filter((f) => f.kind !== kind) : [];
       const manifest: UpdateManifest = {
         v: 1,
         k: 'u',
-        app: 'windows',
+        app,
         ver,
         at: Math.floor(Date.now() / 1000),
         notes: String(notes || '').trim().slice(0, 300) || (old && old.ver === ver ? old.notes : ''),
@@ -2655,15 +2893,15 @@ export class MerlinCore {
       if (text.length > 1024) throw new Error('Manifesto de atualização longo demais (limite de 1024 caracteres).');
       newManifestMsgId = await this.tg.sendText(text, idxRef);
       manifestPosted = true;
-      this.db.setMeta('updateManifest', text);
-      this.db.setMeta('manifestMsgId', String(newManifestMsgId));
-      this.manifestMsgId = newManifestMsgId;
+      this.db.setMeta(`updateManifest:${app}`, text);
+      this.db.setMeta(`manifestMsgId:${app}`, String(newManifestMsgId));
+      if (app === PLATFORM) this.manifestMsgId = newManifestMsgId;
       if (oldManifestMsgId > 0 && oldManifestMsgId !== newManifestMsgId) {
         await this.tg.deleteMessages([oldManifestMsgId], idxRef).catch(() => undefined);
       }
       // remove do canal de indice instaladores e registros antigos (versoes anteriores ou substituidos)
       const keep = new Set(manifest.files.map((f) => f.fid));
-      const stale = this.db.listCompleteFiles().filter((f) => isInternalPath(f.path) && !keep.has(f.id));
+      const stale = this.db.listCompleteFiles().filter((f) => f.path.startsWith(`.updates/${app}/`) && !keep.has(f.id));
       for (const oldFile of stale) {
         try {
           const oldParts = this.db.getParts(oldFile.id);
@@ -2685,7 +2923,7 @@ export class MerlinCore {
         }
       }
       this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
-      this.log(`Atualização v${ver} (${kind}) publicada no canal.`);
+      this.log(`Atualização ${app} v${ver} (${kind}) publicada no canal.`);
       return { ok: true, update: this.buildUpdateView() };
     } catch (e: any) {
       if (!manifestPosted && row) {
@@ -2746,11 +2984,22 @@ export class MerlinCore {
       this.settings.pinned = this.settings.pinned.map((p) => (p === oldPath ? newPath : p));
       saveSettings(this.settings);
     }
-    if (this.cf.ready) {
+    if (IS_WINDOWS && this.cf.ready) {
       try {
         await this.cf.remove(oldPath);
       } catch {
         // placeholder antigo some na reconciliacao
+      }
+      await this.reconcile().catch(() => undefined);
+    } else if (!IS_WINDOWS && this.settings.rootPath) {
+      const from = safeJoin(this.settings.rootPath, oldPath);
+      const to = safeJoin(this.settings.rootPath, newPath);
+      if (from && to && existsSync(from)) {
+        await fsp.mkdir(dirname(to), { recursive: true }).catch(() => undefined);
+        await fsp.rename(from, to).catch(async () => {
+          await fsp.copyFile(from, to).catch(() => undefined);
+          await fsp.unlink(from).catch(() => undefined);
+        });
       }
       await this.reconcile().catch(() => undefined);
     }
@@ -2834,12 +3083,16 @@ export class MerlinCore {
         this.settings.pinned = this.settings.pinned.filter((p) => p !== rel);
         saveSettings(this.settings);
       }
-      if (this.cf.ready) {
+      if (IS_WINDOWS && this.cf.ready) {
         try {
           await this.cf.remove(rel);
         } catch {
           // ignora
         }
+        await this.reconcile().catch(() => undefined);
+      } else if (!IS_WINDOWS && this.settings.rootPath) {
+        const full = safeJoin(this.settings.rootPath, rel);
+        if (full) await fsp.unlink(full).catch(() => undefined);
         await this.reconcile().catch(() => undefined);
       }
       this.emit({ type: 'state' });
@@ -2946,22 +3199,30 @@ export class MerlinCore {
 
     for (const f of all) {
       let st: PlaceholderStat | null = null;
-      if (this.cf.ready) {
+      let linuxOnDisk = 0;
+      if (IS_WINDOWS && this.cf.ready) {
         try {
           st = await this.cf.stat(f.path);
         } catch {
           st = null;
         }
+      } else if (!IS_WINDOWS && this.settings.rootPath) {
+        const full = safeJoin(this.settings.rootPath, f.path);
+        if (full) {
+          const lst = await fsp.stat(full).catch(() => null);
+          if (lst && lst.isFile()) linuxOnDisk = Math.min(lst.size, f.size);
+        }
       }
-      const onDisk = st && st.exists ? st.onDisk : 0;
+      const onDisk = IS_WINDOWS ? (st && st.exists ? st.onDisk : 0) : linuxOnDisk;
       const af = activeByRel.get(f.path);
+      const linuxDl = this.linuxDownloads.get(f.path);
       const isPinned = pinned.has(f.path) || (st ? st.pinState === 1 : false);
       let state: FileView['state'];
-      if (af) state = 'downloading';
+      if (af || linuxDl) state = 'downloading';
       else if (isPinned) state = 'pinned';
       else if (onDisk >= f.size && f.size > 0) state = 'local';
       else if (onDisk > 0) state = 'partial';
-      else if (this.cf.ready && st && !st.exists) state = 'missing';
+      else if (IS_WINDOWS && this.cf.ready && st && !st.exists) state = 'missing';
       else state = 'cloud';
       const top = topFolderOf(f.path);
       files.push({
@@ -2975,7 +3236,7 @@ export class MerlinCore {
         pinned: isPinned,
         selected: !top || !disabled.has(top),
         topFolder: top,
-        downloading: af ? { done: Math.min(af.done, af.total), total: af.total } : null,
+        downloading: af ? { done: Math.min(af.done, af.total), total: af.total } : linuxDl ? { done: Math.min(linuxDl.done, linuxDl.total), total: linuxDl.total } : null,
       });
     }
 
@@ -3036,6 +3297,8 @@ export class MerlinCore {
     const home = app.getPath('home');
     return {
       version: app.getVersion(),
+      platform: PLATFORM,
+      sessionSecure: sessionStorageSecure(),
       apiConfigured: !!this.api,
       apiError: this.apiError,
       loggedIn: this.loggedIn,
@@ -3046,6 +3309,7 @@ export class MerlinCore {
       helperReady: this.helperReady,
       helperError: this.helperError,
       syncing: this.syncing,
+      syncingManual: this.syncingManual,
       syncError: this.syncError,
       files,
       folders,
@@ -3074,7 +3338,7 @@ export class MerlinCore {
     }
     this.stopLocalFsWatcher();
     try {
-      if (this.cf.ready) await this.cf.stop();
+      if (IS_WINDOWS && this.cf.ready) await this.cf.stop();
     } catch {
       // ignora
     }

@@ -36,6 +36,7 @@ function run(file: string, args: string[], timeout = 15000): string {
 // Le os mapeamentos ativos do `subst`. Usa PowerShell com UTF-8 para preservar acentos no caminho.
 export function listSubst(): Map<string, string> {
   const out = new Map<string, string>();
+  if (process.platform !== 'win32') return out;
   try {
     const ps = "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; subst";
     const text = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps]);
@@ -220,6 +221,9 @@ export function ensureVirtualDrive(root: string, opts?: { oldRoot?: string | nul
 
 // Estado atual sem alterar nada (usado no modo dev).
 export function inspectVirtualDrive(root: string, preferred = ''): VirtualDriveInfo {
+  if (process.platform !== 'win32') {
+    return { letter: '', root: root || '', label: LABEL, mounted: !!root, persistent: false };
+  }
   const map = listSubst();
   const targetNorm = normPath(root);
   for (const [letter, path] of map) {
@@ -229,6 +233,7 @@ export function inspectVirtualDrive(root: string, preferred = ''): VirtualDriveI
 }
 
 export function removeVirtualDrive(root: string): void {
+  if (process.platform !== 'win32') return;
   const targetNorm = normPath(root);
   for (const [letter, path] of listSubst()) {
     if (normPath(path) === targetNorm) unmountLetter(letter);

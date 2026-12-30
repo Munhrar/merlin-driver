@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MerlinCore, validateRootFolder, type PreparedUpdate } from './core';
-import { buildWindowsInstallerScript, type InstallerKind } from './update';
+import { buildLinuxAppImageScript, buildWindowsInstallerScript } from './update';
+import { IS_LINUX, IS_WINDOWS, buildAutostartDesktop, currentAppImagePath } from './platform';
 import { userDataDir } from './config';
 
 let win: BrowserWindow | null = null;
@@ -46,6 +47,8 @@ migrateOldUserData();
 // O upgrade substitui/remove a versao anterior; em falha, mantem a atual e reabre.
 // Nunca toca %APPDATA% (login session.bin/settings.json/index.db) nem a pasta de placeholders.
 function launchInstallerAfterExit(u: PreparedUpdate, background: boolean): { ok: boolean; message?: string } {
+  if (IS_LINUX) return launchAppImageAfterExit(u, background);
+  if (!IS_WINDOWS) return { ok: false, message: 'Atualização automática indisponível nesta plataforma.' };
   try {
     const script = buildWindowsInstallerScript({
       installer: u.file,
@@ -70,6 +73,34 @@ function launchInstallerAfterExit(u: PreparedUpdate, background: boolean): { ok:
   }
 }
 
+// Linux/AppImage: script sh espera o app fechar, substitui o AppImage antigo pelo
+// novo (rename atomico na mesma pasta, apagando a velha), grava o resultado e reabre.
+// Sem AppImage (ex.: .deb) ou sem permissao de escrita na pasta dele, nao substitui
+// nada e avisa: atualize manualmente. Nunca toca ~/.config (login/dados) nem a pasta.
+function launchAppImageAfterExit(u: PreparedUpdate, background: boolean): { ok: boolean; message?: string } {
+  const current = currentAppImagePath();
+  if (!current) {
+    return { ok: false, message: 'Este Merlin não está rodando como AppImage (ex.: pacote .deb), então não se atualiza sozinho. Baixe o AppImage novo ou atualize o pacote manualmente — seu login e seus arquivos são mantidos.' };
+  }
+  try {
+    const script = buildLinuxAppImageScript({
+      installer: u.file,
+      version: u.version,
+      currentAppImage: current,
+      pid: process.pid,
+      userDataDir: userDataDir(),
+      rootPath: core.settings.rootPath,
+      background,
+    });
+    const child = spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' });
+    child.on('error', () => undefined);
+    child.unref();
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, message: 'Não foi possível preparar a atualização: ' + String(e?.message || e) };
+  }
+}
+
 // Aviso de fechamento para a autoatualizacao: mostra a janela + notificacao da bandeja,
 // contagem regressiva de 30s e opcao de adiar. Sem resposta, fecha e instala sozinho.
 let closeResponseResolve: ((v: 'install' | 'postpone') => void) | null = null;
@@ -87,7 +118,7 @@ function requestCloseForUpdate(version: string): Promise<'install' | 'postpone'>
     // notificacao e melhor esforco
   }
   try {
-    tray?.displayBalloon?.({
+    if (IS_WINDOWS) tray?.displayBalloon?.({
       title: 'Merlin Driver — atualização pronta',
       content: `Instalando a v${version}: o app fecha e reabre sozinho em ${seconds}s. Abra a janela para adiar.`,
     });
@@ -112,6 +143,11 @@ function requestCloseForUpdate(version: string): Promise<'install' | 'postpone'>
 }
 
 async function installPreparedUpdate(u: PreparedUpdate, auto: boolean): Promise<{ ok: boolean; message?: string; version?: string; restarting?: boolean; postponed?: boolean }> {
+  if (IS_LINUX && !currentAppImagePath()) {
+    const message = 'Atualização baixada e conferida, mas este Merlin não roda como AppImage (ex.: .deb): instale a nova versão manualmente. Login e arquivos são mantidos.';
+    core.markUpdateError(u.version, message);
+    return { ok: false, version: u.version, message };
+  }
   if (auto) {
     const answer = await requestCloseForUpdate(u.version);
     if (answer === 'postpone') {
@@ -179,11 +215,17 @@ async function boot(): Promise<void> {
 }
 
 function iconFile(): string | undefined {
-  const iconCandidates = [
-    join(process.resourcesPath || '', 'icon.ico'),
-    join(__dirname, '..', 'build', 'icon.ico'),
-    join(__dirname, '..', 'build', 'icon.png'),
-  ];
+  const iconCandidates = IS_LINUX
+    ? [
+        join(process.resourcesPath || '', 'icon.png'),
+        join(__dirname, '..', 'build', 'icon.png'),
+        join(__dirname, '..', 'brand', 'merlin-driver-icon-256.png'),
+      ]
+    : [
+        join(process.resourcesPath || '', 'icon.ico'),
+        join(__dirname, '..', 'build', 'icon.ico'),
+        join(__dirname, '..', 'build', 'icon.png'),
+      ];
   return iconCandidates.find((p) => p && existsSync(p));
 }
 
@@ -253,14 +295,15 @@ function setupTray(): void {
   if (devUserData) return;
   try {
     const icon = iconFile();
-    tray = new Tray(icon || join(process.resourcesPath || '', 'icon.ico'));
+    if (!icon) return;
+    tray = new Tray(icon);
     tray.setToolTip('Merlin Driver — sincronizando em segundo plano');
     const menu = Menu.buildFromTemplate([
       { label: 'Abrir Merlin Driver', click: () => showMainWindow() },
       {
         label: 'Sincronizar agora',
         click: () => {
-          void core.syncNow().catch(() => undefined);
+          void core.syncNow(true).catch(() => undefined);
         },
       },
       { type: 'separator' },
@@ -281,11 +324,21 @@ function setupTray(): void {
   }
 }
 
-// Inicia junto com o Windows em segundo plano (sem janela) para observar a pasta.
+// Inicia junto com o sistema em segundo plano (sem janela) para observar a pasta:
+// Windows = login item; Linux = entrada XDG em ~/.config/autostart.
 function setupAutoStart(): void {
   if (devUserData || !app.isPackaged) return;
   try {
-    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ['--background'] });
+    if (IS_LINUX) {
+      const execPath = currentAppImagePath() || process.execPath;
+      const dir = join(app.getPath('home'), '.config', 'autostart');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'merlin-driver.desktop'), buildAutostartDesktop(execPath, iconFile()), 'utf8');
+      return;
+    }
+    if (IS_WINDOWS) {
+      app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ['--background'] });
+    }
   } catch {
     // sem inicio automatico o app continua funcionando quando aberto manualmente
   }
@@ -312,7 +365,7 @@ function registerIpc(): void {
   h('root:validate', (dir: string) => validateRootFolder(dir));
   h('drive:mount', () => core.mountVirtualDrive());
   h('drive:open', () => core.openVirtualDrive());
-  h('sync:now', () => core.syncNow().then(() => ({ ok: true })));
+  h('sync:now', () => core.syncNow(true).then(() => ({ ok: true })));
   h('index:rebuild', () => core.rebuildIndex());
 
   // arquivos

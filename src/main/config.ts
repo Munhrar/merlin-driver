@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { IS_LINUX, IS_WINDOWS } from './platform';
 
 export interface ApiConfig {
   api_id: number;
@@ -105,24 +106,51 @@ export function loadApiConfig(): ApiConfig {
   throw new Error('config.json com api_id/api_hash nao encontrado.');
 }
 
+// Cofre do sistema: DPAPI no Windows; no Linux, o chaveiro da sessao grafica
+// (GNOME Keyring/KWallet via safeStorage). Sem chaveiro (backend "basic_text" ou
+// indisponivel), o Linux usa um fallback documentado: arquivo session.bin com
+// permissao 0600 e conteudo apenas ofuscado (prefixo "plain:") — protege de outros
+// usuarios da maquina, mas nao de quem ja tem acesso a conta. O Windows mantem o
+// comportamento antigo (sem DPAPI, nao salva).
+export function sessionStorageSecure(): boolean {
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return false;
+    if (IS_LINUX && safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function loadSession(): string {
   try {
     if (!existsSync(sessionFile())) return '';
+    const raw = readFileSync(sessionFile(), 'utf8').trim();
+    if (!raw) return '';
+    if (raw.startsWith('plain:')) {
+      return Buffer.from(raw.slice('plain:'.length), 'base64').toString('utf8');
+    }
     if (!safeStorage.isEncryptionAvailable()) return '';
-    const b64 = readFileSync(sessionFile(), 'utf8').trim();
-    if (!b64) return '';
-    return safeStorage.decryptString(Buffer.from(b64, 'base64'));
+    return safeStorage.decryptString(Buffer.from(raw, 'base64'));
   } catch {
     return '';
   }
 }
 
 export function saveSession(session: string): void {
-  if (!safeStorage.isEncryptionAvailable()) {
+  if (sessionStorageSecure()) {
+    const enc = safeStorage.encryptString(session);
+    writeFileSync(sessionFile(), enc.toString('base64'), { encoding: 'utf8', mode: 0o600 });
+    if (IS_LINUX) try { chmodSync(sessionFile(), 0o600); } catch { /* melhor esforco */ }
+    return;
+  }
+  if (IS_WINDOWS) {
     throw new Error('Cofre do Windows (DPAPI) indisponivel; sessao nao pode ser salva com seguranca.');
   }
-  const enc = safeStorage.encryptString(session);
-  writeFileSync(sessionFile(), enc.toString('base64'), 'utf8');
+  // Linux sem chaveiro: fallback 0600 (ver comentario acima). Nunca perder o login
+  // em silencio e melhor do que obrigar QR a cada abertura; a UI avisa a diferenca.
+  writeFileSync(sessionFile(), 'plain:' + Buffer.from(session, 'utf8').toString('base64'), { encoding: 'utf8', mode: 0o600 });
+  try { chmodSync(sessionFile(), 0o600); } catch { /* melhor esforco */ }
 }
 
 export function clearSession(): void {

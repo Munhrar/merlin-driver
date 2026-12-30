@@ -26,6 +26,8 @@ export interface Settings {
   webPort: number;
   webLan: boolean;
   webToken: string;
+  // autoatualizacao silenciosa pelo canal (padrao ligado; so desliga se o usuario desligar)
+  autoUpdate: boolean;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -39,6 +41,7 @@ const DEFAULT_SETTINGS: Settings = {
   webPort: 8973,
   webLan: false,
   webToken: '',
+  autoUpdate: true,
 };
 
 export function userDataDir(): string {
@@ -69,6 +72,7 @@ export function loadSettings(): Settings {
       webPort: Number.isInteger(raw.webPort) && raw.webPort >= 1024 && raw.webPort <= 65535 ? raw.webPort : 8973,
       webLan: raw.webLan === true,
       webToken: typeof raw.webToken === 'string' ? raw.webToken : '',
+      autoUpdate: raw.autoUpdate !== false,
     };
   } catch {
     return { ...DEFAULT_SETTINGS, disabledFolders: [], pinned: [] };

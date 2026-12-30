@@ -197,7 +197,7 @@ export class TelegramService {
       autoReconnect: true,
       deviceModel: 'Merlin Driver Desktop',
       systemVersion: 'Windows 10',
-      appVersion: '1.3.0',
+      appVersion: '1.3.1',
       langCode: 'pt',
     } as any);
   }

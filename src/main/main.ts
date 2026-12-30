@@ -1,9 +1,10 @@
-import { app, BrowserWindow, ipcMain, Menu, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, Notification, Tray } from 'electron';
 import { spawn } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { MerlinCore, validateRootFolder } from './core';
-import type { InstallerKind } from './update';
+import { MerlinCore, validateRootFolder, type PreparedUpdate } from './core';
+import { buildWindowsInstallerScript, type InstallerKind } from './update';
+import { userDataDir } from './config';
 
 let win: BrowserWindow | null = null;
 let core: MerlinCore;
@@ -39,29 +40,23 @@ function migrateOldUserData(): void {
 }
 migrateOldUserData();
 
-function psQuote(s: string): string {
-  return "'" + String(s).replace(/'/g, "''") + "'";
-}
-
-// Depois que o app fechar, executa o instalador baixado em modo silencioso e reabre o Merlin Driver.
-// O instalador roda por um PowerShell oculto e destacado, que espera o PID atual terminar para
-// liberar os arquivos, instala, apaga o instalador temporario e inicia o app de novo.
-function launchInstallerAfterExit(installer: string, kind: InstallerKind, appExe: string): { ok: boolean; message?: string } {
+// Depois que o app fechar, executa o instalador baixado em modo silencioso e reabre o
+// Merlin Driver. O script (update.ts) espera o fechamento gracioso e, se o processo nao
+// sair, encerra SOMENTE processos do proprio Merlin (app + MerlinCf.exe desta instalacao).
+// O upgrade substitui/remove a versao anterior; em falha, mantem a atual e reabre.
+// Nunca toca %APPDATA% (login session.bin/settings.json/index.db) nem a pasta de placeholders.
+function launchInstallerAfterExit(u: PreparedUpdate, background: boolean): { ok: boolean; message?: string } {
   try {
-    const pid = process.pid;
-    const runInstaller =
-      kind === 'msi'
-        ? `Start-Process -FilePath 'msiexec.exe' -ArgumentList ${psQuote(`/i "${installer}" /qn /norestart`)} -PassThru -Wait`
-        : `Start-Process -FilePath ${psQuote(installer)} -ArgumentList '/S' -PassThru -Wait`;
-    const script = [
-      `$ErrorActionPreference = 'SilentlyContinue'`,
-      `try { $me = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($me) { $me.WaitForExit(20000) | Out-Null } } catch {}`,
-      `Start-Sleep -Milliseconds 400`,
-      `try { ${runInstaller} } catch {}`,
-      `Start-Sleep -Milliseconds 600`,
-      `try { Remove-Item -LiteralPath ${psQuote(installer)} -Force -ErrorAction SilentlyContinue } catch {}`,
-      `if (Test-Path -LiteralPath ${psQuote(appExe)}) { Start-Process -FilePath ${psQuote(appExe)} }`,
-    ].join('; ');
+    const script = buildWindowsInstallerScript({
+      installer: u.file,
+      kind: u.kind,
+      version: u.version,
+      appExe: process.execPath,
+      pid: process.pid,
+      userDataDir: userDataDir(),
+      rootPath: core.settings.rootPath,
+      background,
+    });
     const child = spawn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script],
@@ -73,6 +68,74 @@ function launchInstallerAfterExit(installer: string, kind: InstallerKind, appExe
   } catch (e: any) {
     return { ok: false, message: 'Não foi possível iniciar o instalador: ' + String(e?.message || e) };
   }
+}
+
+// Aviso de fechamento para a autoatualizacao: mostra a janela + notificacao da bandeja,
+// contagem regressiva de 30s e opcao de adiar. Sem resposta, fecha e instala sozinho.
+let closeResponseResolve: ((v: 'install' | 'postpone') => void) | null = null;
+function requestCloseForUpdate(version: string): Promise<'install' | 'postpone'> {
+  const seconds = 30;
+  core.markWaitingClose(seconds);
+  try {
+    if (Notification.isSupported()) {
+      new Notification({
+        title: 'Merlin Driver — atualização pronta',
+        body: `A v${version} será instalada em silêncio. O app vai fechar e reabrir sozinho; seu login e seus arquivos são mantidos.`,
+      }).show();
+    }
+  } catch {
+    // notificacao e melhor esforco
+  }
+  try {
+    tray?.displayBalloon?.({
+      title: 'Merlin Driver — atualização pronta',
+      content: `Instalando a v${version}: o app fecha e reabre sozinho em ${seconds}s. Abra a janela para adiar.`,
+    });
+  } catch {
+    // bandeja sem balao
+  }
+  showMainWindow();
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('evt', { type: 'update:close-request', version, seconds });
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      closeResponseResolve = null;
+      resolve('install');
+    }, seconds * 1000);
+    closeResponseResolve = (v) => {
+      clearTimeout(timer);
+      closeResponseResolve = null;
+      resolve(v);
+    };
+  });
+}
+
+async function installPreparedUpdate(u: PreparedUpdate, auto: boolean): Promise<{ ok: boolean; message?: string; version?: string; restarting?: boolean; postponed?: boolean }> {
+  if (auto) {
+    const answer = await requestCloseForUpdate(u.version);
+    if (answer === 'postpone') {
+      core.postponeAutoUpdate(60);
+      return { ok: false, postponed: true, version: u.version, message: 'Atualização adiada por 60 minutos.' };
+    }
+  }
+  const background = startHidden || !win || win.isDestroyed() || !win.isVisible();
+  core.markInstalling(u.version);
+  const launched = launchInstallerAfterExit(u, background);
+  if (!launched.ok) { core.markUpdateError(u.version, launched.message || 'Não foi possível iniciar o instalador.'); return launched; }
+  // fechamento gracioso: nucleo, helper CfAPI e processo principal, sem perder login/dados
+  cleanedUp = true;
+  quitting = true;
+  try {
+    await Promise.race([
+      core.shutdown(),
+      new Promise((r) => setTimeout(r, 15000)),
+    ]);
+  } catch (err) {
+    console.error('shutdown', err);
+  }
+  setTimeout(() => app.exit(0), 300);
+  return { ok: true, version: u.version, restarting: true };
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -93,6 +156,7 @@ if (!gotLock) {
 async function boot(): Promise<void> {
   Menu.setApplicationMenu(null);
   core = new MerlinCore();
+  core.setAutoUpdateHandler(async (u) => { await installPreparedUpdate(u, true); });
   setupTray();
   setupAutoStart();
   core.setWindowGetter(() => win);
@@ -269,6 +333,11 @@ function registerIpc(): void {
   h('update:check', () => core.checkForUpdate());
   h('update:pick', () => core.pickUpdateFile());
   h('update:publish', (filePath: string, notes?: string) => core.publishUpdate(filePath, notes));
+  h('update:set-auto', (enabled: boolean) => core.setAutoUpdate(!!enabled));
+  h('update:close-response', (answer: string) => {
+    if (closeResponseResolve) closeResponseResolve(answer === 'postpone' ? 'postpone' : 'install');
+    return { ok: true };
+  });
   h('update:install', async () => {
     let res: Awaited<ReturnType<MerlinCore['installUpdate']>>;
     try {
@@ -276,17 +345,11 @@ function registerIpc(): void {
     } catch (e: any) {
       return { ok: false, message: String(e?.message || e) };
     }
-    if (!res.ok || !res.file || !res.kind) return res;
-    const launched = launchInstallerAfterExit(res.file, res.kind, process.execPath);
-    if (!launched.ok) return launched;
-    cleanedUp = true;
-    try {
-      await core.shutdown();
-    } catch (err) {
-      console.error('shutdown', err);
-    }
-    setTimeout(() => app.exit(0), 300);
-    return { ok: true, version: res.version, restarting: true };
+    if (!res.ok || !res.file || !res.kind || !res.version) return res;
+    return installPreparedUpdate(
+      { version: res.version, file: res.file, kind: res.kind, sha256: res.sha256 || '' },
+      false,
+    );
   });
 }
 

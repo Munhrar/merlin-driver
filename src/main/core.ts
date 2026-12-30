@@ -3,7 +3,7 @@
 import { app, dialog, shell, type BrowserWindow } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, readdirSync, statSync, watch, type FSWatcher, type Stats } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync, watch, type FSWatcher, type Stats } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import QRCode from 'qrcode';
@@ -19,7 +19,7 @@ import {
 } from './telegram';
 import { CATEGORY_ORDER, categoryForFile, categoryPathForFile, categoryRank, isCategoryName } from './categorize';
 import {
-  compareVersions, isInternalPath, parseInstallerName, parseUpdateManifest, updateFilePath,
+  compareVersions, decideAutoUpdate, isInternalPath, parseInstallerName, parseUpdateManifest, updateFilePath,
   type InstallerKind, type UpdateFileEntry, type UpdateManifest,
 } from './update';
 import {
@@ -96,7 +96,7 @@ export interface UploadSnapshot {
   message?: string;
 }
 
-export type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'installing' | 'error';
+export type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'ready' | 'deferred' | 'waiting-close' | 'installing' | 'error';
 
 export interface UpdateView {
   current: string;
@@ -111,6 +111,16 @@ export interface UpdateView {
   progressDone: number;
   progressTotal: number;
   error: string;
+  autoUpdate: boolean;
+  autoStatus: string;
+  closeCountdownEndsAt: number;
+}
+
+export interface PreparedUpdate {
+  version: string;
+  file: string;
+  kind: InstallerKind;
+  sha256: string;
 }
 
 export interface UiState {
@@ -296,6 +306,15 @@ export class MerlinCore {
     phase: 'idle', done: 0, total: 0, error: '', version: '',
   };
   private installKindCache: InstallerKind | null | undefined = undefined;
+  private autoTimer: NodeJS.Timeout | null = null;
+  private autoRetryTimer: NodeJS.Timeout | null = null;
+  private autoReady: PreparedUpdate | null = null;
+  private autoPostponedUntil = 0;
+  private autoFailedVersion = '';
+  private autoFailedAt = 0;
+  private autoBusyReason = '';
+  private closeCountdownEndsAt = 0;
+  private onAutoUpdateReady: ((u: PreparedUpdate) => Promise<void>) | null = null;
   // modo de desenvolvimento (MERLIN_DEV_MOCK=1): testa UI/placeholders sem Telegram
   private devMock = process.env.MERLIN_DEV_MOCK === '1';
 
@@ -558,6 +577,8 @@ export class MerlinCore {
 
   // ---------- boot / sessao ----------
   async init(): Promise<void> {
+    this.readUpdateResult();
+    this.ensureAutoTimer();
     if (this.devMock) {
       await this.devInit();
       return;
@@ -897,6 +918,14 @@ export class MerlinCore {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.autoTimer) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = null;
+    }
+    if (this.autoRetryTimer) {
+      clearTimeout(this.autoRetryTimer);
+      this.autoRetryTimer = null;
     }
     this.db.clearIndex();
     this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
@@ -1340,6 +1369,7 @@ export class MerlinCore {
     // O botao Sincronizar (e o polling de 15s) tambem varrem a pasta local: arquivo novo
     // colocado pelo Explorer sobe aqui mesmo se o fs.watch nao tiver disparado a tempo.
     await this.scanLocalChanges();
+    void this.maybeAutoUpdate('sync');
     if (this.syncQueued) {
       this.syncQueued = false;
       await this.syncNow();
@@ -2158,22 +2188,30 @@ export class MerlinCore {
     }
   }
 
-  // Descobre se o app instalado veio do NSIS (.exe) ou do MSI, para escolher o instalador certo.
+  // Descobre os formatos instalados (NSIS .exe e/ou MSI) pelo registro de desinstalacao.
+  private detectInstallKinds(): InstallerKind[] {
+    if (process.platform !== 'win32') return [];
+    try {
+      const ps = "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Merlin Driver*' } | ForEach-Object { $k = if ($_.WindowsInstaller -eq 1 -or ([string]$_.UninstallString) -match 'msiexec') { 'msi' } else { 'nsis' }; $k + '|' + [string]$_.InstallLocation }";
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        encoding: 'utf8', windowsHide: true, timeout: 15000,
+      }).trim();
+      const exeDir = dirname(process.execPath).toLowerCase();
+      const rows = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => {
+        const i = l.indexOf('|');
+        return { kind: l.slice(0, i) as InstallerKind, loc: l.slice(i + 1).trim().toLowerCase() };
+      }).filter((r) => r.kind === 'msi' || r.kind === 'nsis');
+      // o formato cuja pasta e a deste executavel vem primeiro (NSIS e MSI coexistindo)
+      rows.sort((a, b) => Number(b.loc === exeDir) - Number(a.loc === exeDir));
+      return Array.from(new Set(rows.map((r) => r.kind)));
+    } catch {
+      return [];
+    }
+  }
+
   private detectInstallKind(): InstallerKind | null {
     if (this.installKindCache !== undefined) return this.installKindCache;
-    this.installKindCache = null;
-    if (process.platform !== 'win32') return this.installKindCache;
-    try {
-      const ps = "$e = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Merlin Drive*' -or $_.DisplayName -like 'Merlin Driver*' } | Select-Object -First 1; if ($e) { if ($e.WindowsInstaller -eq 1 -or ([string]$e.UninstallString) -match 'msiexec') { 'msi' } else { 'nsis' } }";
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 15000,
-      }).trim();
-      if (out === 'msi' || out === 'nsis') this.installKindCache = out;
-    } catch {
-      // sem registro legivel: cai no instalador disponivel
-    }
+    this.installKindCache = this.detectInstallKinds()[0] || null;
     return this.installKindCache;
   }
 
@@ -2186,6 +2224,154 @@ export class MerlinCore {
     return man.files.find((f) => f.kind === 'nsis') || man.files.find((f) => f.kind === 'msi') || null;
   }
 
+  // ---------- autoatualizacao silenciosa ----------
+  setAutoUpdateHandler(fn: (u: PreparedUpdate) => Promise<void>): void {
+    this.onAutoUpdateReady = fn;
+  }
+
+  private ensureAutoTimer(): void {
+    if (this.autoTimer) return;
+    // verificacao periodica (30 min): sincroniza metadados e avalia a autoatualizacao
+    this.autoTimer = setInterval(() => {
+      if (this.stopping || !this.loggedIn) return;
+      if (this.settings.rootPath && !this.syncing) void this.syncNow();
+      else void this.maybeAutoUpdate('timer');
+    }, 30 * 60 * 1000);
+  }
+
+  private transferBusyReason(): string {
+    if (this.uploading) return 'há um envio/importação em andamento';
+    if (this.activeFetches.size > 0) return 'há um download em andamento pelo Explorer';
+    if (this.hydrateActive > 0 || this.hydrateQueue.length > 0) return 'há arquivos sendo baixados para este dispositivo';
+    return '';
+  }
+
+  // Le o resultado gravado pelo launcher da atualizacao anterior (update-result.json).
+  // Sucesso: limpa temporarios. Falha: segura a retentativa automatica da mesma versao por 24h.
+  // Nunca toca session.bin/settings.json/index.db nem a pasta de placeholders.
+  private readUpdateResult(): void {
+    try {
+      const dir = join(userDataDir(), 'updates');
+      const raw = readFileSync(join(dir, 'update-result.json'), 'utf8');
+      const r = JSON.parse(raw);
+      if (r && typeof r.version === 'string') {
+        if (r.ok && compareVersions(r.version, app.getVersion()) <= 0) {
+          void fsp.rm(join(dir, 'update-result.json'), { force: true }).catch(() => undefined);
+        } else if (!r.ok) {
+          this.autoFailedVersion = r.version;
+          this.autoFailedAt = Number(r.at) || 0;
+          if (compareVersions(r.version, app.getVersion()) > 0) {
+            this.updateRun = {
+              phase: 'error', done: 0, total: 0, version: r.version,
+              error: 'A instalação automática anterior falhou e a versão atual foi mantida (login e dados preservados). Tente pelo painel Atualizações.',
+            };
+          }
+        }
+      }
+    } catch {
+      // sem resultado anterior
+    }
+  }
+
+  async setAutoUpdate(enabled: boolean): Promise<{ ok: boolean; update: UpdateView }> {
+    this.settings.autoUpdate = !!enabled;
+    saveSettings(this.settings);
+    if (!enabled && this.autoRetryTimer) {
+      clearTimeout(this.autoRetryTimer);
+      this.autoRetryTimer = null;
+    }
+    this.emit({ type: 'state' });
+    if (enabled) void this.maybeAutoUpdate('toggle');
+    return { ok: true, update: this.buildUpdateView() };
+  }
+
+  postponeAutoUpdate(minutes = 60): void {
+    this.autoPostponedUntil = Date.now() + Math.max(1, minutes) * 60 * 1000;
+    this.closeCountdownEndsAt = 0;
+    if (this.autoReady) {
+      this.updateRun = { phase: 'deferred', done: 0, total: 0, error: '', version: this.autoReady.version };
+    }
+    this.scheduleAutoRetry(minutes * 60 * 1000);
+    this.emit({ type: 'toast', kind: 'info', message: `Atualização adiada por ${minutes} minutos. Seu login e seus arquivos não são afetados.` });
+    this.emit({ type: 'state' });
+  }
+
+  markWaitingClose(seconds: number): void {
+    this.closeCountdownEndsAt = Date.now() + seconds * 1000;
+    if (this.autoReady) this.updateRun = { phase: 'waiting-close', done: 0, total: 0, error: '', version: this.autoReady.version };
+    this.emit({ type: 'state' });
+  }
+
+  markUpdateError(version: string, message: string): void {
+    this.closeCountdownEndsAt = 0;
+    this.autoFailedVersion = version;
+    this.autoFailedAt = Date.now();
+    this.updateRun = { phase: 'error', done: 0, total: 0, error: message, version };
+    this.emit({ type: 'state' });
+  }
+
+  markInstalling(version: string): void {
+    this.closeCountdownEndsAt = 0;
+    this.updateRun = { phase: 'installing', done: 0, total: 0, error: '', version };
+    this.emit({ type: 'state' });
+  }
+
+  private scheduleAutoRetry(ms: number): void {
+    if (this.autoRetryTimer) clearTimeout(this.autoRetryTimer);
+    this.autoRetryTimer = setTimeout(() => {
+      this.autoRetryTimer = null;
+      void this.maybeAutoUpdate('retry');
+    }, Math.min(Math.max(ms, 5000), 2 * 3600 * 1000));
+  }
+
+  async maybeAutoUpdate(_reason: string): Promise<void> {
+    if (this.stopping || this.devMock) return;
+    const man = this.updateManifest();
+    const view = this.buildUpdateView();
+    const decision = decideAutoUpdate({
+      enabled: this.settings.autoUpdate,
+      loggedIn: this.loggedIn,
+      packaged: app.isPackaged,
+      available: view.available,
+      ready: !!this.autoReady && !!man && this.autoReady.version === man.ver,
+      busyTransfer: !!this.transferBusyReason(),
+      phase: this.updateRun.phase,
+      postponedUntil: this.autoPostponedUntil,
+      failedVersion: this.autoFailedVersion,
+      failedAt: this.autoFailedAt,
+      version: man ? man.ver : '',
+      now: Date.now(),
+    });
+    this.autoBusyReason = decision.action === 'defer' ? decision.reason : '';
+    if (this.updateRun.phase === 'error' && man && this.updateRun.version === man.ver) {
+      // falha de download/hash: nao martelar o canal a cada sincronizacao
+      this.scheduleAutoRetry(30 * 60 * 1000);
+      return;
+    }
+    if (decision.action === 'download') {
+      this.emit({ type: 'toast', kind: 'info', message: `Baixando a atualização v${man!.ver} em segundo plano…` });
+      const res = await this.downloadUpdate();
+      if (res.ok && res.file) {
+        this.emit({ type: 'toast', kind: 'ok', message: `Atualização v${res.version} baixada e conferida. Ela será instalada em silêncio.` });
+        void this.maybeAutoUpdate('downloaded');
+      }
+      return;
+    }
+    if (decision.action === 'defer') {
+      if (this.autoReady && this.updateRun.phase !== 'deferred') {
+        this.updateRun = { phase: 'deferred', done: 0, total: 0, error: '', version: this.autoReady.version };
+        this.emit({ type: 'state' });
+      }
+      const wait = this.autoPostponedUntil > Date.now() ? this.autoPostponedUntil - Date.now() : 30000;
+      this.scheduleAutoRetry(wait);
+      return;
+    }
+    if (decision.action === 'install' && this.autoReady && this.onAutoUpdateReady) {
+      const ready = this.autoReady;
+      await this.onAutoUpdateReady(ready).catch((e: any) => this.log('autoatualizacao: ' + String(e?.message || e)));
+    }
+  }
+
   private buildUpdateView(): UpdateView {
     const current = app.getVersion();
     const man = this.updateManifest();
@@ -2194,6 +2380,16 @@ export class MerlinCore {
     const available = newer && !!entry;
     const run = this.updateRun;
     const sameVersion = !!man && run.version === man.ver;
+    let autoStatus: string;
+    if (!this.settings.autoUpdate) autoStatus = 'Autoatualização desligada — instale manualmente quando quiser.';
+    else if (run.phase === 'downloading') autoStatus = 'Baixando a nova versão em segundo plano…';
+    else if (run.phase === 'verifying') autoStatus = 'Conferindo o instalador (SHA-256)…';
+    else if (run.phase === 'waiting-close') autoStatus = 'Aguardando o fechamento do app para instalar…';
+    else if (run.phase === 'installing') autoStatus = 'Instalando a nova versão e removendo a antiga…';
+    else if (run.phase === 'deferred') autoStatus = this.autoBusyReason || 'Instalação adiada; será retomada automaticamente.';
+    else if (run.phase === 'ready') autoStatus = 'Nova versão baixada e conferida; instalação silenciosa em instantes.';
+    else if (available) autoStatus = 'Autoatualização ligada: a nova versão será baixada e instalada em silêncio.';
+    else autoStatus = 'Autoatualização ligada: verificação a cada sincronização e a cada 30 minutos.';
     return {
       current,
       hasManifest: !!man,
@@ -2207,18 +2403,20 @@ export class MerlinCore {
       progressDone: sameVersion ? run.done : 0,
       progressTotal: sameVersion ? run.total : 0,
       error: sameVersion ? run.error : '',
+      autoUpdate: this.settings.autoUpdate,
+      autoStatus,
+      closeCountdownEndsAt: this.closeCountdownEndsAt,
     };
   }
 
   // Botao "Verificar atualizacoes": relê os metadados do canal e compara com a versao instalada.
   async checkForUpdate(): Promise<{ ok: boolean; message?: string; update: UpdateView }> {
     if (!this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.', update: this.buildUpdateView() };
-    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing') {
+    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing' || this.updateRun.phase === 'waiting-close') {
       return { ok: false, message: 'Há uma atualização em andamento.', update: this.buildUpdateView() };
     }
     if (!this.devMock) {
       if (!this.tg) return { ok: false, message: 'Telegram desconectado.', update: this.buildUpdateView() };
-      this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
       await this.syncNow();
       if (this.syncError) {
         const update = this.buildUpdateView();
@@ -2227,18 +2425,19 @@ export class MerlinCore {
         return { ok: false, message: update.error, update };
       }
     }
-    this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
     this.emit({ type: 'state' });
+    void this.maybeAutoUpdate('check');
     return { ok: true, update: this.buildUpdateView() };
   }
 
-  // Baixa o instalador do Telegram, confere o SHA-256 e devolve o arquivo pronto para instalar.
-  async installUpdate(): Promise<{ ok: boolean; message?: string; simulated?: boolean; version?: string; file?: string; kind?: InstallerKind; sha256?: string }> {
-    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing') {
+  // Baixa (ou reusa, conferindo de novo) o instalador, valida tamanho e SHA-256 e deixa
+  // pronto em <userData>/updates. Nao instala: quem instala e o launcher do processo
+  // principal, depois do aviso de fechamento. Falha de hash apaga o arquivo e nada muda.
+  async downloadUpdate(): Promise<{ ok: boolean; message?: string; simulated?: boolean; version?: string; file?: string; kind?: InstallerKind; sha256?: string }> {
+    if (this.updateRun.phase === 'downloading' || this.updateRun.phase === 'verifying' || this.updateRun.phase === 'installing' || this.updateRun.phase === 'waiting-close') {
       return { ok: false, message: 'Já existe uma atualização em andamento.' };
     }
     if (!this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.' };
-    if (this.uploading) return { ok: false, message: 'Aguarde a importação atual terminar antes de instalar a atualização.' };
     const man = this.updateManifest();
     if (!man) return { ok: false, message: 'Nenhuma atualização foi publicada no canal ainda.' };
     if (compareVersions(man.ver, app.getVersion()) <= 0) {
@@ -2246,6 +2445,9 @@ export class MerlinCore {
     }
     const entry = this.pickUpdateEntry(man);
     if (!entry) return { ok: false, message: 'O manifesto de atualização não tem um instalador compatível com este computador.' };
+    if (this.autoReady && this.autoReady.version === man.ver && existsSync(this.autoReady.file)) {
+      return { ok: true, version: man.ver, file: this.autoReady.file, kind: this.autoReady.kind, sha256: this.autoReady.sha256 };
+    }
 
     let file: FileRow | null = null;
     if (!this.devMock) {
@@ -2259,13 +2461,29 @@ export class MerlinCore {
     const dir = join(userDataDir(), 'updates');
     await fsp.mkdir(dir, { recursive: true }).catch(() => undefined);
     const dest = join(dir, entry.name);
+    // limpa instaladores temporarios antigos (so dentro de updates/; nunca dados do usuario)
     try {
       for (const f of await fsp.readdir(dir)) {
-        if (f !== entry.name) await fsp.rm(join(dir, f), { recursive: true, force: true }).catch(() => undefined);
+        if (f !== entry.name && f !== 'update-result.json') await fsp.rm(join(dir, f), { recursive: true, force: true }).catch(() => undefined);
       }
-      await fsp.rm(dest, { force: true }).catch(() => undefined);
     } catch {
       // ignora limpeza
+    }
+
+    // reusa um download anterior somente se tamanho e SHA-256 conferirem de novo
+    try {
+      const st = await fsp.stat(dest);
+      if (st.isFile() && st.size === entry.size) {
+        this.updateRun = { phase: 'verifying', done: 0, total: entry.size, error: '', version: man.ver };
+        this.emit({ type: 'state' });
+        const got = await sha256Range(dest, 0, entry.size);
+        if (got === entry.sha256.toLowerCase()) {
+          return this.finishDownloadReady(man, entry, dest, got);
+        }
+        await fsp.rm(dest, { force: true }).catch(() => undefined);
+      }
+    } catch {
+      // sem arquivo reaproveitavel
     }
 
     this.updateRun = { phase: 'downloading', done: 0, total: entry.size, error: '', version: man.ver };
@@ -2288,7 +2506,6 @@ export class MerlinCore {
         }
       };
       if (this.devMock) {
-        // modo dev: bytes sinteticos (zeros) para exercitar download + SHA-256 sem Telegram
         await this.streamSyntheticZeros(entry.size, 0, entry.size, async (piece) => {
           await onChunk(piece);
           return true;
@@ -2316,12 +2533,17 @@ export class MerlinCore {
     const got = hash.digest('hex');
     if (written !== entry.size || got !== entry.sha256.toLowerCase()) {
       await fsp.rm(dest, { force: true }).catch(() => undefined);
-      const msg = 'O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado.';
+      const msg = 'O instalador baixado não confere com o SHA-256 publicado no canal. Nada foi instalado e a versão atual segue funcionando.';
       this.updateRun = { phase: 'error', done: 0, total: 0, error: msg, version: man.ver };
       this.emit({ type: 'state' });
       return { ok: false, message: msg };
     }
+    return this.finishDownloadReady(man, entry, dest, got);
+  }
 
+  private async finishDownloadReady(
+    man: UpdateManifest, entry: UpdateFileEntry, dest: string, sha256: string,
+  ): Promise<{ ok: boolean; message?: string; simulated?: boolean; version?: string; file?: string; kind?: InstallerKind; sha256?: string }> {
     if (this.devMock || !app.isPackaged) {
       await fsp.rm(dest, { force: true }).catch(() => undefined);
       this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
@@ -2332,17 +2554,35 @@ export class MerlinCore {
         message: `Atualização v${man.ver} baixada e conferida (SHA-256 ok). A instalação só é executada no app instalado (modo desenvolvimento).`,
       };
     }
-
-    this.updateRun.phase = 'installing';
+    this.autoReady = { version: man.ver, file: dest, kind: entry.kind, sha256 };
+    const busy = this.transferBusyReason();
+    this.updateRun = { phase: busy ? 'deferred' : 'ready', done: entry.size, total: entry.size, error: '', version: man.ver };
+    this.autoBusyReason = busy ? `Aguardando: ${busy}.` : '';
     this.emit({ type: 'state' });
-    return { ok: true, version: man.ver, file: dest, kind: entry.kind, sha256: got };
+    return { ok: true, version: man.ver, file: dest, kind: entry.kind, sha256 };
+  }
+
+  // Instalacao manual (botao): baixa/confere e devolve pronto; se houver transferencia
+  // ativa, adia em vez de interromper (a autoatualizacao retoma quando liberar).
+  async installUpdate(): Promise<{ ok: boolean; message?: string; simulated?: boolean; version?: string; file?: string; kind?: InstallerKind; sha256?: string }> {
+    const res = await this.downloadUpdate();
+    if (!res.ok || !res.file) return res;
+    const busy = this.transferBusyReason();
+    if (busy) {
+      this.autoPostponedUntil = 0;
+      this.scheduleAutoRetry(30000);
+      return { ok: false, message: `Atualização v${res.version} baixada e conferida, mas a instalação foi adiada: ${busy}. Ela será instalada automaticamente quando terminar.` };
+    }
+    this.updateRun = { phase: 'installing', done: 0, total: 0, error: '', version: res.version || '' };
+    this.emit({ type: 'state' });
+    return res;
   }
 
   private async inspectUpdateFile(abs: string): Promise<{ ok: boolean; message?: string; path?: string; name?: string; version?: string; kind?: InstallerKind; size?: number }> {
     const p = resolve(String(abs || ''));
     const parsed = parseInstallerName(p);
     if (!parsed) {
-      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi (ex.: MerlinDriver-Setup-1.3.0.exe).' };
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe ou .msi (ex.: MerlinDriver-Setup-1.3.1.exe).' };
     }
     try {
       const st = await fsp.stat(p);

@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           # O prepare-resources informa apenas um trecho mascarado; mesmo assim,
           # removemos essa linha para não expor nenhuma parte das credenciais.
-          npm run dist:linux 2>&1 | grep -v '^config ok ->'
+          npm run dist:linux -- --publish never 2>&1 | grep -v '^config ok ->'
 
       - name: Listar arquivos gerados
         shell: bash

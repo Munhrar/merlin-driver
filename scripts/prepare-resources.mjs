@@ -33,7 +33,11 @@ if (hash.length !== 32) {
   console.warn(`AVISO: api_hash tem ${hash.length} caracteres (o Telegram usa 32). O app sera empacotado, mas o login vai falhar com API_ID_INVALID ate corrigir config.local.json em https://my.telegram.org e gerar o instalador de novo.`);
 }
 const target = join(buildDir, 'config.json');
-writeFileSync(target, JSON.stringify({ api_id: id, api_hash: hash }, null, 2), 'utf8');
+const out = { api_id: id, api_hash: hash };
+for (const k of ['google_client_id', 'google_client_secret']) {
+  if (typeof cfg[k] === 'string' && cfg[k]) out[k] = cfg[k];
+}
+writeFileSync(target, JSON.stringify(out, null, 2), 'utf8');
 console.log(`config ok -> build/config.json (api_id ${String(id).slice(0, 2)}***, api_hash ${hash.length} chars)`);
 
 const linuxOnly = process.argv.includes('--linux');

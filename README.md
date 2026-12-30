@@ -565,4 +565,4 @@ merlin-drive/
 
 Uso pessoal. Projeto privado, sem licença de redistribuição.
 
-O conceito de painel web no navegador foi inspirado no [NebulaFTP](https://github.com/samucamg/NebulaFTP), de **samucamg**, distribuído sob a licença **MIT**. Nenhum código do NebulaFTP foi copiado; a implementação do painel é original do Merlin Driver. Detalhes e créditos em [NOTICE.md](NOTICE.md).
+O Merlin Driver nasceu de forma independente e já existia antes de o autor conhecer o NebulaFTP — ele não foi inspirado no NebulaFTP nem derivado dele. Depois, apenas o conceito de painel web no navegador do [NebulaFTP](https://github.com/samucamg/NebulaFTP), de **samucamg** (licença **MIT**), serviu de referência para o painel local da v1.3.0. Nenhum código do NebulaFTP foi copiado; a implementação do painel é original do Merlin Driver. Detalhes e créditos em [NOTICE.md](NOTICE.md).

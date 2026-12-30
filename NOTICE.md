@@ -1,9 +1,15 @@
 # Créditos e avisos de terceiros
 
-## NebulaFTP (inspiração conceitual do painel web)
+## NebulaFTP (referência posterior, só do painel web)
 
-O painel web local do Merlin Driver foi inspirado no **conceito** de painel no
-navegador do projeto **NebulaFTP**, de **samucamg**:
+O Merlin Driver **nasceu de forma independente**: o projeto já existia, com
+sua arquitetura própria (placeholders CfAPI, unidade virtual, canal privado na
+conta pessoal do Telegram), antes de o autor conhecer o NebulaFTP. Ele não foi
+inspirado no NebulaFTP nem derivado dele.
+
+Depois de conhecer o projeto **NebulaFTP**, de **samucamg**, apenas o
+**conceito** de painel no navegador serviu de referência para o painel web
+local adicionado na v1.3.0:
 
 - Projeto: https://github.com/samucamg/NebulaFTP
 - Licença do NebulaFTP: **MIT**

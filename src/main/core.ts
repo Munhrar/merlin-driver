@@ -402,18 +402,30 @@ export class MerlinCore {
     } catch (e: any) {
       this.apiError = String(e.message || e);
     }
-    this.providers = createProviders(
-      {
-        googleClientId: this.api?.google_client_id,
-        googleClientSecret: this.api?.google_client_secret,
-      },
-      {
-        load: (id) => loadProviderTokens(id),
-        save: (id, t) => saveProviderTokens(id, t),
-        clear: (id) => clearProviderTokens(id),
-      },
-      async (url) => { await shell.openExternal(url); },
-    );
+    try {
+      // createProviders devolve uma LISTA; o nucleo indexa por id num Map.
+      // (Na v1.3.3 a lista era guardada direto no campo Map: providers.get nao
+      // existia, getState lancava e a janela abria escura/vazia.)
+      this.providers = new Map(
+        createProviders(
+          {
+            googleClientId: this.api?.google_client_id,
+            googleClientSecret: this.api?.google_client_secret,
+          },
+          {
+            load: (id) => loadProviderTokens(id),
+            save: (id, t) => saveProviderTokens(id, t),
+            clear: (id) => clearProviderTokens(id),
+          },
+          async (url) => { await shell.openExternal(url); },
+        ).map((p) => [p.id, p] as const),
+      );
+    } catch (e: any) {
+      // Provedor externo quebrado nao pode derrubar o app: segue so com Telegram
+      // e o erro aparece como aviso no cartao de provedores.
+      this.providers = new Map();
+      this.providerErrors.set('google-drive', `Provedor indisponível nesta abertura: ${String(e?.message || e)}`);
+    }
     this.wireCf();
     this.webPanel = new WebPanel({
       version: app.getVersion(),
@@ -3044,7 +3056,7 @@ export class MerlinCore {
     const p = resolve(String(abs || ''));
     const parsed = parseInstallerName(p);
     if (!parsed) {
-      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.3.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.3.AppImage).' };
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.4.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.4.AppImage).' };
     }
     try {
       const st = await fsp.stat(p);
@@ -3574,15 +3586,27 @@ export class MerlinCore {
             usedBytes: null, totalBytes: null, error: '', isDefault: this.settings.defaultProvider === 'telegram',
           };
         }
-        const p = this.providers.get(c.id);
-        const q = this.providerQuota.get(c.id);
-        return {
-          id: c.id, label: c.label, configured: this.providerConfigured(c.id),
-          connected: !!p?.isConnected(), accountLabel: p?.accountLabel() || '',
-          usedBytes: q ? q.used : null, totalBytes: q ? q.total : null,
-          error: this.providerErrors.get(c.id) || '',
-          isDefault: this.settings.defaultProvider === c.id,
-        };
+        // Defensivo: qualquer erro ao montar a visao de um provedor vira aviso
+        // no cartao dele; getState nunca pode falhar por causa de provedor.
+        try {
+          const p = this.providers.get(c.id);
+          const q = this.providerQuota.get(c.id);
+          return {
+            id: c.id, label: c.label, configured: this.providerConfigured(c.id),
+            connected: !!p?.isConnected(), accountLabel: p?.accountLabel() || '',
+            usedBytes: q ? q.used : null, totalBytes: q ? q.total : null,
+            error: this.providerErrors.get(c.id) || '',
+            isDefault: this.settings.defaultProvider === c.id,
+          };
+        } catch (e: any) {
+          return {
+            id: c.id, label: c.label, configured: false,
+            connected: false, accountLabel: '',
+            usedBytes: null, totalBytes: null,
+            error: `Provedor indisponível: ${String(e?.message || e)}`,
+            isDefault: false,
+          };
+        }
       }),
       defaultProvider: this.settings.defaultProvider,
       categoryProviders: { ...this.settings.categoryProviders },

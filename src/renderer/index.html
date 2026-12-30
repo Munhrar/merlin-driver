@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Merlin Driver</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <section id="login-view" class="login hidden"></section>
+      <section id="main-view" class="main hidden">
+        <header class="topbar">
+          <div class="brand">
+            <img class="brand-mark" src="logo-mark.png" alt="" draggable="false" />
+            <span class="brand-name">Merlin <b>Driver</b></span>
+          </div>
+          <div id="topbar-right" class="topbar-right"></div>
+        </header>
+        <div id="main-content" class="main-content"></div>
+        <footer id="statusbar" class="statusbar"></footer>
+      </section>
+      <div id="toasts" class="toasts"></div>
+      <div id="modal" class="modal-backdrop hidden"></div>
+      <div id="update-modal" class="modal-backdrop hidden"></div>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

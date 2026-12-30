@@ -9,9 +9,12 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import QRCode from 'qrcode';
 import { CfBridge, type FetchRequest, type PlaceholderItem, type PlaceholderStat } from './cf';
 import {
-  clearSession, loadApiConfig, loadSession, loadSettings, saveSession, saveSettings, sessionStorageSecure, userDataDir,
+  clearProviderTokens, clearSession, loadApiConfig, loadProviderTokens, loadSession, loadSettings,
+  saveProviderTokens, saveSession, saveSettings, sessionStorageSecure, userDataDir,
   type ApiConfig, type Settings,
 } from './config';
+import { createProviders, PROVIDER_CATALOG } from './providers/registry';
+import type { ProviderQuota, StorageProvider } from './providers/types';
 import { IndexDb, type FileRow, type PartRow } from './db';
 import {
   CHANNEL_TITLE, humanError, partMax, TelegramService,
@@ -70,7 +73,21 @@ export interface FileView {
   pinned: boolean;
   selected: boolean;
   topFolder: string;
+  provider: string;
+  providerLabel: string;
   downloading: { done: number; total: number } | null;
+}
+
+export interface ProviderView {
+  id: string;
+  label: string;
+  configured: boolean;
+  connected: boolean;
+  accountLabel: string;
+  usedBytes: number | null;
+  totalBytes: number | null;
+  error: string;
+  isDefault: boolean;
 }
 
 export interface FolderView {
@@ -149,6 +166,9 @@ export interface UiState {
   update: UpdateView;
   drive: VirtualDriveInfo | null;
   web: WebPanelStatus & { token: string };
+  providers: ProviderView[];
+  defaultProvider: string;
+  categoryProviders: Record<string, string>;
 }
 
 interface ActiveFetch {
@@ -368,6 +388,11 @@ export class MerlinCore {
   private localDone = new Map<string, string>(); // diskRel lower -> "size:mtime" ja enviado
   private webPanel: WebPanel | null = null;
   private lastLocalDirsSig = '';
+  // provedores externos (Google Drive e futuros via registry)
+  private providers = new Map<string, StorageProvider>();
+  private providerQuota = new Map<string, ProviderQuota>();
+  private providerErrors = new Map<string, string>();
+  private lastProviderSyncAt = 0;
 
   constructor() {
     this.settings = loadSettings();
@@ -377,6 +402,18 @@ export class MerlinCore {
     } catch (e: any) {
       this.apiError = String(e.message || e);
     }
+    this.providers = createProviders(
+      {
+        googleClientId: this.api?.google_client_id,
+        googleClientSecret: this.api?.google_client_secret,
+      },
+      {
+        load: (id) => loadProviderTokens(id),
+        save: (id, t) => saveProviderTokens(id, t),
+        clear: (id) => clearProviderTokens(id),
+      },
+      async (url) => { await shell.openExternal(url); },
+    );
     this.wireCf();
     this.webPanel = new WebPanel({
       version: app.getVersion(),
@@ -572,6 +609,12 @@ export class MerlinCore {
   // Le uma faixa [offset, offset+length) do arquivo guardado no Telegram, entregando pedacos de ate SEND_CHUNK.
   // O callback pode devolver false para interromper (cancelamento/erro tratado fora).
   private async streamFileRange(file: FileRow, offset: number, length: number, onChunk: (piece: Buffer) => Promise<boolean | void> | boolean | void): Promise<void> {
+    if (file.provider && file.provider !== 'telegram') {
+      const provider = this.providers.get(file.provider);
+      if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado. Conecte o provedor para baixar este arquivo.`);
+      await provider.downloadRange(file.remoteId, offset, length, onChunk);
+      return;
+    }
     if (!this.tg) throw new Error('Telegram desconectado.');
     const parts = this.db.getParts(file.id);
     const needStart = offset;
@@ -631,6 +674,11 @@ export class MerlinCore {
     if (this.settings.rootPath) {
       void this.mountVirtualDrive();
       this.startLocalWatcher();
+    }
+    if (this.settings.rootPath && this.anyExternalConnected()) {
+      this.ensurePollTimer();
+      void this.startWebPanelIfEnabled();
+      void this.syncNow();
     }
     if (!this.api) return;
     const session = loadSession();
@@ -732,8 +780,153 @@ export class MerlinCore {
   private ensurePollTimer(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
-      if (this.loggedIn && !this.syncing && !this.stopping && this.settings.rootPath) void this.syncNow();
+      if ((this.loggedIn || this.anyExternalConnected()) && !this.syncing && !this.stopping && this.settings.rootPath) void this.syncNow();
     }, 15000);
+  }
+
+  // ---------- provedores de armazenamento ----------
+  providerLabel(id: string): string {
+    if (id === 'telegram') return 'Telegram';
+    return this.providers.get(id)?.label || PROVIDER_CATALOG.find((c) => c.id === id)?.label || id;
+  }
+
+  private anyExternalConnected(): boolean {
+    for (const p of this.providers.values()) if (p.isConnected()) return true;
+    return false;
+  }
+
+  private providerConfigured(id: string): boolean {
+    if (id === 'google-drive') return !!this.api?.google_client_id;
+    return true;
+  }
+
+  providerForRel(rel: string): string {
+    const top = topFolderOf(normalizeRel(rel));
+    const chosen = (top && this.settings.categoryProviders[top]) || this.settings.defaultProvider || 'telegram';
+    if (chosen === 'telegram') return 'telegram';
+    const p = this.providers.get(chosen);
+    return p && p.isConnected() ? chosen : 'telegram';
+  }
+
+  async connectProvider(id: string): Promise<{ ok: boolean; message?: string }> {
+    const p = this.providers.get(id);
+    if (!p) return { ok: false, message: 'Provedor desconhecido.' };
+    try {
+      await p.connect();
+      this.providerErrors.delete(id);
+      this.ensurePollTimer();
+      void this.startWebPanelIfEnabled();
+      this.emit({ type: 'state' });
+      await this.syncNow(true);
+      return { ok: true };
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      this.providerErrors.set(id, msg);
+      this.emit({ type: 'state' });
+      return { ok: false, message: msg };
+    }
+  }
+
+  async disconnectProvider(id: string): Promise<{ ok: boolean; message?: string }> {
+    const p = this.providers.get(id);
+    if (!p) return { ok: false, message: 'Provedor desconhecido.' };
+    try {
+      await p.disconnect(); // apaga o token local; arquivos remotos ficam intactos
+      this.providerQuota.delete(id);
+      if (this.settings.defaultProvider === id) this.settings.defaultProvider = 'telegram';
+      for (const k of Object.keys(this.settings.categoryProviders)) {
+        if (this.settings.categoryProviders[k] === id) delete this.settings.categoryProviders[k];
+      }
+      saveSettings(this.settings);
+      this.emit({ type: 'state' });
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, message: String(e?.message || e) };
+    }
+  }
+
+  setDefaultProvider(id: string): { ok: boolean; message?: string } {
+    if (id !== 'telegram' && !this.providers.get(id)?.isConnected()) {
+      return { ok: false, message: 'Conecte este provedor antes de torná-lo o padrão.' };
+    }
+    this.settings.defaultProvider = id;
+    saveSettings(this.settings);
+    this.emit({ type: 'state' });
+    return { ok: true };
+  }
+
+  setCategoryProvider(category: string, id: string): { ok: boolean; message?: string } {
+    const cat = normalizeRel(category);
+    if (!cat || cat.includes('/')) return { ok: false, message: 'Categoria inválida.' };
+    if (!id) delete this.settings.categoryProviders[cat];
+    else {
+      if (id !== 'telegram' && !this.providers.get(id)?.isConnected()) {
+        return { ok: false, message: 'Conecte este provedor antes de usá-lo numa categoria.' };
+      }
+      this.settings.categoryProviders[cat] = id;
+    }
+    saveSettings(this.settings);
+    this.emit({ type: 'state' });
+    return { ok: true };
+  }
+
+  // Sincroniza provedores externos: lista a pasta Merlin Driver de cada um e
+  // reconcilia com o índice. Arquivo apagado fora some daqui; arquivo na lixeira
+  // remota aparece na Lixeira do Merlin; conteúdo alterado (rev/tamanho) recria
+  // o placeholder/cópia. Sem duplicar: identidade é (provedor, remoteId).
+  private async syncProviders(force: boolean): Promise<void> {
+    const connected = Array.from(this.providers.values()).filter((p) => p.isConnected());
+    if (!connected.length || !this.settings.rootPath) return;
+    const now = Date.now();
+    if (!force && now - this.lastProviderSyncAt < 60000) return;
+    this.lastProviderSyncAt = now;
+    for (const provider of connected) {
+      try {
+        const [remote, quota] = await Promise.all([
+          provider.list(),
+          provider.quota().catch(() => null),
+        ]);
+        if (quota) this.providerQuota.set(provider.id, quota);
+        this.providerErrors.delete(provider.id);
+        const seen = new Set<string>();
+        for (const rf of remote) {
+          seen.add(rf.remoteId);
+          const name = rf.path.split('/').pop() || rf.path;
+          let rel = rf.trashed ? `${TRASH_FOLDER}/${name}` : normalizeRel(rf.path);
+          if (!rel) continue;
+          const localId = `${provider.id}:${rf.remoteId}`;
+          const prev = this.db.getFileById(localId);
+          if (rf.trashed && prev && topFolderOf(prev.path) === TRASH_FOLDER) rel = prev.path;
+          else rel = this.uniquePath(rel, localId);
+          const changed = !prev || prev.remoteRev !== rf.rev || prev.size !== rf.size || prev.path !== rel;
+          const { oldPath } = this.db.upsertExternal({
+            provider: provider.id, remoteId: rf.remoteId, path: rel,
+            size: rf.size, mtime: rf.mtime, rev: rf.rev, sha256: rf.sha256,
+            trashed: !!rf.trashed,
+          });
+          if (oldPath) this.needsRecreate.add(oldPath);
+          if (changed && prev) this.needsRecreate.add(rel);
+          if (prev && prev.path !== rel && this.settings.pinned.includes(prev.path)) {
+            this.settings.pinned = this.settings.pinned.map((x) => (x === prev.path ? rel : x));
+            saveSettings(this.settings);
+          }
+        }
+        for (const row of this.db.listByProvider(provider.id)) {
+          if (seen.has(row.remoteId)) continue;
+          if (row.trashed) continue; // na lixeira remota: list() pode não trazer; mantém até restaurar/excluir
+          this.needsRecreate.add(row.path);
+          this.db.removeFile(row.id);
+          if (this.settings.pinned.includes(row.path)) {
+            this.settings.pinned = this.settings.pinned.filter((x) => x !== row.path);
+            saveSettings(this.settings);
+          }
+        }
+      } catch (e: any) {
+        const msg = String(e?.message || e);
+        this.providerErrors.set(provider.id, msg);
+        this.log(`sync ${provider.label}: ${msg}`);
+      }
+    }
   }
 
   async startServices(): Promise<void> {
@@ -1401,7 +1594,7 @@ export class MerlinCore {
   }
 
   async syncNow(manual = false): Promise<void> {
-    if (!this.loggedIn || (!this.tg && !this.devMock)) return;
+    if (!this.devMock && !this.loggedIn && !this.anyExternalConnected()) return;
     if (this.syncPromise) {
       this.syncQueued = true;
       if (manual) this.syncQueuedManual = true;
@@ -1417,7 +1610,7 @@ export class MerlinCore {
     this.emit({ type: 'state' });
     this.syncPromise = (async () => {
       try {
-        await this.doSync();
+        await this.doSync(manual);
       } catch (e: any) {
         this.syncError = humanError(e);
         this.log('sync: ' + this.syncError);
@@ -1441,14 +1634,19 @@ export class MerlinCore {
     }
   }
 
-  private async doSync(): Promise<void> {
+  private async doSync(manual = false): Promise<void> {
     if (this.devMock) {
       await this.ensureHelper();
       await this.reconcile();
       return;
     }
-    if (!this.tg) return;
     if (!this.settings.rootPath) return;
+    await this.ensureHelper();
+    await this.syncProviders(manual);
+    if (!this.tg || !this.loggedIn) {
+      await this.reconcile();
+      return;
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         await this.ensureChannel();
@@ -1889,7 +2087,7 @@ export class MerlinCore {
         if (!first || topDirs.length > 0) this.emit({ type: 'state' });
       }
       if (this.devMock) return;
-      if (!this.loggedIn || !this.tg || !this.helperReady || this.uploading || this.syncing) return;
+      if ((!this.loggedIn && !this.anyExternalConnected()) || !this.helperReady || this.uploading || this.syncing) return;
 
       const allFiles = await this.collectDiskFiles(root);
       const dbLower = new Set(this.db.listCompleteFiles().map((f) => f.path.toLowerCase()));
@@ -1941,14 +2139,14 @@ export class MerlinCore {
           type: 'toast',
           kind: 'info',
           message:
-            'Enviando para a nuvem do Telegram — depois do envio, apenas a cópia dentro do Merlin Driver é apagada; seu arquivo original fora daqui não é afetado. Dica: use copiar e colar para cá para manter o original (recortar e colar também funciona).',
+            'Enviando para a nuvem — depois do envio, apenas a cópia dentro do Merlin Driver é apagada; seu arquivo original fora daqui não é afetado. Dica: use copiar e colar para cá para manter o original (recortar e colar também funciona).',
         });
         this.log(
-          'Arquivo(s) do Explorer serão enviados à nuvem do Telegram; apenas a cópia dentro do Merlin Driver será apagada após o envio (copiar e colar mantém o original intacto; recortar e colar também funciona).',
+          'Arquivo(s) do Explorer serão enviados à nuvem; apenas a cópia dentro do Merlin Driver será apagada após o envio (copiar e colar mantém o original intacto; recortar e colar também funciona).',
         );
       } else {
-        this.emit({ type: 'toast', kind: 'info', message: 'Enviando para a nuvem do Telegram — a cópia na pasta do Merlin Driver é mantida neste computador.' });
-        this.log('Arquivo(s) da pasta serão enviados à nuvem do Telegram e a cópia local será mantida na pasta de categoria.');
+        this.emit({ type: 'toast', kind: 'info', message: 'Enviando para a nuvem — a cópia na pasta do Merlin Driver é mantida neste computador.' });
+        this.log('Arquivo(s) da pasta serão enviados à nuvem e a cópia local será mantida na pasta de categoria.');
       }
       this.uploading = true;
       this.upload = null;
@@ -2195,7 +2393,7 @@ export class MerlinCore {
   }
 
   async pickImportFiles(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
-    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram e escolha a pasta do Merlin Driver.' : 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram ou conecte um provedor e escolha a pasta do Merlin Driver.' : 'Entre no Telegram ou conecte um provedor, escolha a pasta e aguarde o provedor CfAPI.' };
     const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
       title: 'Importar arquivos para o Merlin Driver',
       buttonLabel: 'Importar',
@@ -2208,7 +2406,7 @@ export class MerlinCore {
   }
 
   async pickImportFolder(): Promise<{ ok: boolean; imported?: number; failed?: number; message?: string; errors?: string[] }> {
-    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram e escolha a pasta do Merlin Driver.' : 'Entre no Telegram, escolha a pasta e aguarde o provedor CfAPI.' };
+    if (!this.readyForImport()) return { ok: false, message: IS_LINUX ? 'Entre no Telegram ou conecte um provedor e escolha a pasta do Merlin Driver.' : 'Entre no Telegram ou conecte um provedor, escolha a pasta e aguarde o provedor CfAPI.' };
     const res = await dialog.showOpenDialog(this.getWindow() || undefined!, {
       title: 'Importar uma pasta inteira para o Merlin Driver',
       buttonLabel: 'Importar pasta',
@@ -2257,7 +2455,8 @@ export class MerlinCore {
   }
 
   private readyForImport(): boolean {
-    return this.loggedIn && !!this.settings.rootPath && this.helperReady && !!this.tg;
+    if (!this.settings.rootPath || !this.helperReady) return false;
+    return (this.loggedIn && !!this.tg) || this.anyExternalConnected();
   }
 
   private emitUpload(u: UploadSnapshot): void {
@@ -2310,9 +2509,37 @@ export class MerlinCore {
     if (idxIds.length && this.settings.indexChannel) await this.tg.deleteMessages(idxIds, this.settings.indexChannel).catch(() => undefined);
   }
 
+  private async importOneExternal(abs: string, rel: string, index: number, count: number, label: string, providerId: string): Promise<void> {
+    const provider = this.providers.get(providerId);
+    if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(providerId)} desconectado.`);
+    const st = await fsp.stat(abs);
+    if (!st.isFile()) throw new Error('não é um arquivo');
+    if (st.size <= 0) throw new Error('arquivos vazios não são suportados');
+    const base = { rel, label, purpose: 'import' as const, index, count };
+    this.emitUpload({ ...base, phase: 'upload', done: 0, total: st.size });
+    const remote = await provider.upload(abs, rel, (done, total) => {
+      this.emitUpload({ ...base, phase: 'upload', done, total: total || st.size });
+    });
+    const old = this.db.getFileByPath(rel);
+    this.db.upsertExternal({
+      provider: providerId, remoteId: remote.remoteId, path: rel,
+      size: remote.size || st.size, mtime: remote.mtime || Math.floor(st.mtimeMs / 1000),
+      rev: remote.rev, sha256: remote.sha256, trashed: false,
+    });
+    if (old && old.id !== `${providerId}:${remote.remoteId}`) {
+      this.needsRecreate.add(rel);
+      if (IS_WINDOWS && this.cf.ready) await this.cf.remove(rel).catch(() => undefined);
+    }
+    this.emitUpload({ ...base, phase: 'done', done: st.size, total: st.size });
+  }
+
   // Envia um arquivo. Importacoes vao para o canal principal SEM legenda (so o nome do arquivo);
   // multiparte e instaladores de atualizacao ganham um registro no canal de indice.
   private async importOne(abs: string, rel: string, index: number, count: number, purpose: 'import' | 'update' = 'import', label = rel): Promise<void> {
+    if (purpose === 'import') {
+      const providerId = this.providerForRel(rel);
+      if (providerId !== 'telegram') return this.importOneExternal(abs, rel, index, count, label, providerId);
+    }
     if (!this.tg) throw new Error('Telegram desconectado.');
     const st = await fsp.stat(abs);
     if (!st.isFile()) throw new Error('não é um arquivo');
@@ -2817,7 +3044,7 @@ export class MerlinCore {
     const p = resolve(String(abs || ''));
     const parsed = parseInstallerName(p);
     if (!parsed) {
-      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.2.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.2.AppImage).' };
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.3.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.3.AppImage).' };
     }
     try {
       const st = await fsp.stat(p);
@@ -2977,9 +3204,21 @@ export class MerlinCore {
   }
 
   private async moveFileLogical(file: FileRow, newPath: string): Promise<void> {
-    await this.postIndexOp({ v: 2, k: 'r', id: file.id, p: newPath, at: Math.floor(Date.now() / 1000) });
+    if (file.provider && file.provider !== 'telegram') {
+      const provider = this.providers.get(file.provider);
+      if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado.`);
+      const toTrash = topFolderOf(newPath) === TRASH_FOLDER;
+      const fromTrash = topFolderOf(file.path) === TRASH_FOLDER;
+      if (toTrash && !fromTrash) await provider.trash(file.remoteId);
+      else if (fromTrash && !toTrash) await provider.restore(file.remoteId, newPath);
+      else await provider.rename(file.remoteId, newPath.split('/').pop() || newPath, newPath);
+      this.db.renameFile(file.id, newPath);
+      this.db.setTrashed(file.id, toTrash);
+    } else {
+      await this.postIndexOp({ v: 2, k: 'r', id: file.id, p: newPath, at: Math.floor(Date.now() / 1000) });
+      this.db.renameFile(file.id, newPath);
+    }
     const oldPath = file.path;
-    this.db.renameFile(file.id, newPath);
     if (this.settings.pinned.includes(oldPath)) {
       this.settings.pinned = this.settings.pinned.map((p) => (p === oldPath ? newPath : p));
       saveSettings(this.settings);
@@ -3064,8 +3303,14 @@ export class MerlinCore {
     if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
     if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ser excluído por aqui.' };
     try {
-      // lapide primeiro: se algo falhar no meio, a reconstrucao nao ressuscita o arquivo
-      await this.postIndexOp({ v: 2, k: 'd', id: file.id, at: Math.floor(Date.now() / 1000) });
+      if (file.provider && file.provider !== 'telegram') {
+        const provider = this.providers.get(file.provider);
+        if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado.`);
+        await provider.deletePermanent(file.remoteId);
+      } else {
+        // lapide primeiro: se algo falhar no meio, a reconstrucao nao ressuscita o arquivo
+        await this.postIndexOp({ v: 2, k: 'd', id: file.id, at: Math.floor(Date.now() / 1000) });
+      }
       if (!this.devMock && this.tg) {
         const parts = this.db.getParts(file.id);
         const mainIds = parts.filter((p) => p.src === 'main').map((p) => p.msgId);
@@ -3126,7 +3371,6 @@ export class MerlinCore {
       await this.streamSyntheticZeros(file.size, start, length, onChunk);
       return;
     }
-    if (!this.loggedIn || !this.tg) throw new Error('Telegram desconectado.');
     await this.streamFileRange(file, start, length, onChunk);
   }
 
@@ -3160,8 +3404,8 @@ export class MerlinCore {
     if (opts.regenerateToken) this.settings.webToken = randomBytes(24).toString('base64url');
     saveSettings(this.settings);
     if (this.settings.webEnabled) {
-      if (!this.loggedIn && !this.devMock) {
-        return { ok: false, message: 'Entre no Telegram para ligar o painel web.', web: this.webStatus() };
+      if (!this.loggedIn && !this.devMock && !this.anyExternalConnected()) {
+        return { ok: false, message: 'Entre no Telegram ou conecte um provedor para ligar o painel web.', web: this.webStatus() };
       }
       await this.startWebPanelIfEnabled();
       const web = this.webStatus();
@@ -3236,6 +3480,8 @@ export class MerlinCore {
         pinned: isPinned,
         selected: !top || !disabled.has(top),
         topFolder: top,
+        provider: f.provider || 'telegram',
+        providerLabel: this.providerLabel(f.provider || 'telegram'),
         downloading: af ? { done: Math.min(af.done, af.total), total: af.total } : linuxDl ? { done: Math.min(linuxDl.done, linuxDl.total), total: linuxDl.total } : null,
       });
     }
@@ -3320,6 +3566,26 @@ export class MerlinCore {
       update: this.buildUpdateView(),
       drive: this.driveInfo ? { ...this.driveInfo } : null,
       web: this.webStatus(),
+      providers: PROVIDER_CATALOG.map((c) => {
+        if (c.id === 'telegram') {
+          return {
+            id: 'telegram', label: 'Telegram', configured: !!this.api, connected: this.loggedIn,
+            accountLabel: this.user ? (this.user.username ? '@' + this.user.username : this.user.firstName) : '',
+            usedBytes: null, totalBytes: null, error: '', isDefault: this.settings.defaultProvider === 'telegram',
+          };
+        }
+        const p = this.providers.get(c.id);
+        const q = this.providerQuota.get(c.id);
+        return {
+          id: c.id, label: c.label, configured: this.providerConfigured(c.id),
+          connected: !!p?.isConnected(), accountLabel: p?.accountLabel() || '',
+          usedBytes: q ? q.used : null, totalBytes: q ? q.total : null,
+          error: this.providerErrors.get(c.id) || '',
+          isDefault: this.settings.defaultProvider === c.id,
+        };
+      }),
+      defaultProvider: this.settings.defaultProvider,
+      categoryProviders: { ...this.settings.categoryProviders },
     };
   }
 

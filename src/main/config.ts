@@ -1,11 +1,15 @@
 import { app, safeStorage } from 'electron';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { IS_LINUX, IS_WINDOWS } from './platform';
 
 export interface ApiConfig {
   api_id: number;
   api_hash: string;
+  // Credenciais OAuth dos provedores externos (opcionais; sem elas o provedor
+  // aparece como "não configurado" e o resto do app funciona igual).
+  google_client_id?: string;
+  google_client_secret?: string;
 }
 
 export interface ChannelRef {
@@ -29,6 +33,9 @@ export interface Settings {
   webToken: string;
   // autoatualizacao silenciosa pelo canal (padrao ligado; so desliga se o usuario desligar)
   autoUpdate: boolean;
+  // provedor padrao para importacoes/envio automatico e excecoes por categoria
+  defaultProvider: string;
+  categoryProviders: Record<string, string>;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -43,6 +50,8 @@ const DEFAULT_SETTINGS: Settings = {
   webLan: false,
   webToken: '',
   autoUpdate: true,
+  defaultProvider: 'telegram',
+  categoryProviders: {},
 };
 
 export function userDataDir(): string {
@@ -74,9 +83,14 @@ export function loadSettings(): Settings {
       webLan: raw.webLan === true,
       webToken: typeof raw.webToken === 'string' ? raw.webToken : '',
       autoUpdate: raw.autoUpdate !== false,
+      defaultProvider: typeof raw.defaultProvider === 'string' && raw.defaultProvider ? raw.defaultProvider : 'telegram',
+      categoryProviders:
+        raw.categoryProviders && typeof raw.categoryProviders === 'object'
+          ? Object.fromEntries(Object.entries(raw.categoryProviders).filter(([, v]) => typeof v === 'string'))
+          : {},
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, disabledFolders: [], pinned: [] };
+    return { ...DEFAULT_SETTINGS, disabledFolders: [], pinned: [], categoryProviders: {} };
   }
 }
 
@@ -98,7 +112,14 @@ export function loadApiConfig(): ApiConfig {
       const raw = JSON.parse(readFileSync(file, 'utf8'));
       const id = Number(raw.api_id);
       const hash = String(raw.api_hash || '');
-      if (Number.isFinite(id) && id > 0 && hash.length > 0) return { api_id: id, api_hash: hash };
+      if (Number.isFinite(id) && id > 0 && hash.length > 0) {
+        return {
+          api_id: id,
+          api_hash: hash,
+          google_client_id: typeof raw.google_client_id === 'string' ? raw.google_client_id : undefined,
+          google_client_secret: typeof raw.google_client_secret === 'string' ? raw.google_client_secret : undefined,
+        };
+      }
     } catch {
       // tenta o proximo
     }
@@ -156,6 +177,53 @@ export function saveSession(session: string): void {
 export function clearSession(): void {
   try {
     writeFileSync(sessionFile(), '', 'utf8');
+  } catch {
+    // ignora
+  }
+}
+
+// ---------- tokens OAuth dos provedores externos ----------
+// Sempre cifrados com safeStorage (DPAPI no Windows, chaveiro no Linux). Sem
+// cofre disponivel, NAO salva em texto puro: conectar falha com erro claro.
+export interface ProviderTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+  accountLabel?: string;
+}
+
+function providerTokenFile(id: string): string {
+  const safe = id.replace(/[^a-z0-9-]/gi, '-');
+  return join(userDataDir(), `provider-${safe}.bin`);
+}
+
+export function loadProviderTokens(id: string): ProviderTokens | null {
+  try {
+    const file = providerTokenFile(id);
+    if (!existsSync(file) || !sessionStorageSecure()) return null;
+    const raw = readFileSync(file, 'utf8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(safeStorage.decryptString(Buffer.from(raw, 'base64')));
+    if (!parsed || typeof parsed.accessToken !== 'string') return null;
+    return parsed as ProviderTokens;
+  } catch {
+    return null;
+  }
+}
+
+export function saveProviderTokens(id: string, tokens: ProviderTokens): void {
+  if (!sessionStorageSecure()) {
+    throw new Error('Cofre do sistema indisponível: o token do provedor não pode ser guardado com segurança neste computador.');
+  }
+  const enc = safeStorage.encryptString(JSON.stringify(tokens));
+  const file = providerTokenFile(id);
+  writeFileSync(file, enc.toString('base64'), { encoding: 'utf8', mode: 0o600 });
+  if (IS_LINUX) try { chmodSync(file, 0o600); } catch { /* melhor esforco */ }
+}
+
+export function clearProviderTokens(id: string): void {
+  try {
+    rmSync(providerTokenFile(id), { force: true });
   } catch {
     // ignora
   }

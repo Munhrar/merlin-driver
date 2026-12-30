@@ -11,6 +11,10 @@ export interface FileRow {
   parts: number;
   complete: number;
   headMsgId: number;
+  provider: string;
+  remoteId: string;
+  remoteRev: string;
+  trashed: number;
 }
 
 export interface PartRow {
@@ -92,6 +96,15 @@ export class IndexDb {
     if (!cols.has('kind')) this.db.exec("ALTER TABLE parts ADD COLUMN kind TEXT NOT NULL DEFAULT 'doc'");
     if (!cols.has('thumb')) this.db.exec("ALTER TABLE parts ADD COLUMN thumb TEXT NOT NULL DEFAULT ''");
     if (!cols.has('src')) this.db.exec("ALTER TABLE parts ADD COLUMN src TEXT NOT NULL DEFAULT 'main'");
+    // provedores externos (Google Drive e futuros): arquivos antigos sao Telegram
+    const fcols = new Set<string>(this.db.prepare('PRAGMA table_info(files)').all().map((r: any) => String(r.name)));
+    if (!fcols.has('provider')) this.db.exec("ALTER TABLE files ADD COLUMN provider TEXT NOT NULL DEFAULT 'telegram'");
+    if (!fcols.has('remote_id')) this.db.exec("ALTER TABLE files ADD COLUMN remote_id TEXT NOT NULL DEFAULT ''");
+    if (!fcols.has('remote_rev')) this.db.exec("ALTER TABLE files ADD COLUMN remote_rev TEXT NOT NULL DEFAULT ''");
+    if (!fcols.has('trashed')) this.db.exec('ALTER TABLE files ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0');
+    // OneDrive foi removido na v1.3.3: limpa registros orfaos do indice
+    // (nenhum usuario real chegou a ter arquivos dele; nada remoto e tocado).
+    this.db.exec("DELETE FROM files WHERE provider = 'onedrive'");
   }
 
   close(): void {
@@ -189,6 +202,10 @@ export class IndexDb {
       parts: Number(row.parts),
       complete: Number(row.complete),
       headMsgId: Number(row.head_msg_id),
+      provider: String(row.provider || 'telegram'),
+      remoteId: String(row.remote_id || ''),
+      remoteRev: String(row.remote_rev || ''),
+      trashed: Number(row.trashed || 0),
     };
   }
 
@@ -249,8 +266,33 @@ export class IndexDb {
     if (loc.kind !== undefined) this.db.prepare('UPDATE parts SET kind = ? WHERE file_id = ? AND idx = ?').run(loc.kind, fileId, idx);
   }
 
+  // Arquivo de provedor externo: id local estavel "<provider>:<remoteId>", sem partes.
+  upsertExternal(f: { provider: string; remoteId: string; path: string; size: number; mtime: number; rev: string; sha256?: string; trashed?: boolean }): { oldPath: string | null } {
+    const id = `${f.provider}:${f.remoteId}`;
+    const prev = this.getFileById(id);
+    const clash = this.getFileByPath(f.path);
+    if (clash && clash.id !== id) this.removeFile(clash.id);
+    this.db.prepare(
+      `INSERT INTO files (id, path, size, sha256, mtime, parts, complete, head_msg_id, provider, remote_id, remote_rev, trashed)
+       VALUES (?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET path=excluded.path, size=excluded.size, sha256=excluded.sha256,
+         mtime=excluded.mtime, complete=1, provider=excluded.provider, remote_id=excluded.remote_id,
+         remote_rev=excluded.remote_rev, trashed=excluded.trashed`,
+    ).run(id, f.path, f.size, f.sha256 || '', f.mtime, f.provider, f.remoteId, f.rev || '', f.trashed ? 1 : 0);
+    return { oldPath: prev && prev.path !== f.path ? prev.path : null };
+  }
+
+  listByProvider(provider: string): FileRow[] {
+    return this.db.prepare('SELECT * FROM files WHERE provider = ? ORDER BY path COLLATE NOCASE').all(provider).map((r: any) => this.mapFile(r));
+  }
+
+  setTrashed(id: string, trashed: boolean): void {
+    this.db.prepare('UPDATE files SET trashed = ? WHERE id = ?').run(trashed ? 1 : 0, id);
+  }
+
   clearIndex(): void {
-    this.db.exec("DELETE FROM parts; DELETE FROM files; DELETE FROM meta WHERE key IN ('cursor','idxCursor','updateManifest','manifestMsgId');");
+    // reconstruir o indice e operacao do Telegram; arquivos de outros provedores ficam
+    this.db.exec("DELETE FROM parts; DELETE FROM files WHERE provider = 'telegram'; DELETE FROM meta WHERE key IN ('cursor','idxCursor','updateManifest','manifestMsgId');");
     this.setMeta('cursor', '0');
     if (this.getMeta('idxCursor') !== null) this.setMeta('idxCursor', '0');
   }

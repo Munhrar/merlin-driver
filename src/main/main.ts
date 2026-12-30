@@ -379,6 +379,10 @@ function registerIpc(): void {
   h('file:delete', (rel: string) => core.deleteFilePermanent(rel));
   h('web:set', (opts: { enabled?: boolean; port?: number; lan?: boolean; regenerateToken?: boolean }) => core.setWebPanel(opts || {}));
   h('web:open', () => core.openWebPanel());
+  h('provider:connect', (id: string) => core.connectProvider(id));
+  h('provider:disconnect', (id: string) => core.disconnectProvider(id));
+  h('provider:set-default', (id: string) => core.setDefaultProvider(id));
+  h('provider:set-category', (category: string, id: string) => core.setCategoryProvider(category, id));
   h('import:files', () => core.pickImportFiles());
   h('import:folder', () => core.pickImportFolder());
 

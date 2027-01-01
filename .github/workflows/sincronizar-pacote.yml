@@ -30,39 +30,22 @@ jobs:
           VERSAO="$(node -p "require(process.argv[1]).version" "$SRC/package.json")"
           echo "Versão do pacote: $VERSAO"
           test "$VERSAO" = "1.4.0"
-          # Preserva configuração real já existente no oficial (se houver).
           for f in config.local.json .env; do
             if [ -f "$f" ]; then cp "$f" "/tmp/preservado-$f"; fi
           done
+          # O token do Actions não pode alterar .github/workflows/; esse
+          # ajuste (release.yml) é feito manualmente pelo usuário.
           rsync -a --delete \
             --exclude='.git/' \
+            --exclude='.github/workflows/' \
             --exclude="$ZIP" \
-            --exclude='.github/workflows/sincronizar-pacote.yml' \
-            --exclude='.github/workflows/teste-release.yml' \
             --exclude='config.local.json' \
             --exclude='.env' \
             "$SRC"/ ./
           for f in config.local.json .env; do
             if [ -f "/tmp/preservado-$f" ]; then cp "/tmp/preservado-$f" "$f"; else rm -f "$f"; fi
           done
-          rm -f "$ZIP" .github/workflows/sincronizar-pacote.yml .github/workflows/teste-release.yml
-          # SHA256SUMS.txt na release (ajuste mínimo de empacotamento).
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('.github/workflows/release.yml')
-          s = p.read_text()
-          if 'SHA256SUMS.txt' not in s:
-              antigo = 'gh release upload "$TAG" "${arquivos[@]}" --clobber'
-              novo = ('(cd instaladores && sha256sum "MerlinDriver-Setup-$VERSION.exe" "MerlinDriver-Setup-$VERSION.msi" "MerlinDriver-$VERSION.AppImage" "MerlinDriver-$VERSION.deb" > SHA256SUMS.txt)\n'
-                      '          gh release upload "$TAG" "${arquivos[@]}" "instaladores/SHA256SUMS.txt" --clobber')
-              assert antigo in s, 'linha de upload da release não encontrada'
-              s = s.replace(antigo, novo)
-              s = s.replace('publicada com os 4 instaladores', 'publicada com os 4 instaladores e SHA256SUMS.txt')
-              p.write_text(s)
-              print('release.yml: SHA256SUMS.txt adicionado')
-          else:
-              print('release.yml: SHA256SUMS.txt já presente')
-          PY
+          rm -f "$ZIP"
           git status --short
           git config user.name "Munhrar"
           git config user.email "Munhrar@users.noreply.github.com"

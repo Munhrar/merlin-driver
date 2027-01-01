@@ -1,0 +1,72 @@
+name: Sincronizar pacote v1.4.0 (temporário)
+"on":
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sincronizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Descompactar e sincronizar o pacote aprovado
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="merlin-driver-teste-pacote-31-12-2026.zip"
+          test -f "$ZIP"
+          rm -rf /tmp/pacote && mkdir -p /tmp/pacote
+          unzip -q "$ZIP" -d /tmp/pacote
+          if [ -f /tmp/pacote/package.json ]; then
+            SRC=/tmp/pacote
+          else
+            SRC="$(find /tmp/pacote -maxdepth 2 -name package.json -printf '%h\n' | head -n 1)"
+          fi
+          test -n "$SRC" && test -f "$SRC/package.json"
+          echo "Raiz do pacote: $SRC"
+          ls -la "$SRC"
+          VERSAO="$(node -p "require(process.argv[1]).version" "$SRC/package.json")"
+          echo "Versão do pacote: $VERSAO"
+          test "$VERSAO" = "1.4.0"
+          # Preserva configuração real já existente no oficial (se houver).
+          for f in config.local.json .env; do
+            if [ -f "$f" ]; then cp "$f" "/tmp/preservado-$f"; fi
+          done
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude="$ZIP" \
+            --exclude='.github/workflows/sincronizar-pacote.yml' \
+            --exclude='.github/workflows/teste-release.yml' \
+            --exclude='config.local.json' \
+            --exclude='.env' \
+            "$SRC"/ ./
+          for f in config.local.json .env; do
+            if [ -f "/tmp/preservado-$f" ]; then cp "/tmp/preservado-$f" "$f"; else rm -f "$f"; fi
+          done
+          rm -f "$ZIP" .github/workflows/sincronizar-pacote.yml .github/workflows/teste-release.yml
+          # SHA256SUMS.txt na release (ajuste mínimo de empacotamento).
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('.github/workflows/release.yml')
+          s = p.read_text()
+          if 'SHA256SUMS.txt' not in s:
+              antigo = 'gh release upload "$TAG" "${arquivos[@]}" --clobber'
+              novo = ('(cd instaladores && sha256sum "MerlinDriver-Setup-$VERSION.exe" "MerlinDriver-Setup-$VERSION.msi" "MerlinDriver-$VERSION.AppImage" "MerlinDriver-$VERSION.deb" > SHA256SUMS.txt)\n'
+                      '          gh release upload "$TAG" "${arquivos[@]}" "instaladores/SHA256SUMS.txt" --clobber')
+              assert antigo in s, 'linha de upload da release não encontrada'
+              s = s.replace(antigo, novo)
+              s = s.replace('publicada com os 4 instaladores', 'publicada com os 4 instaladores e SHA256SUMS.txt')
+              p.write_text(s)
+              print('release.yml: SHA256SUMS.txt adicionado')
+          else:
+              print('release.yml: SHA256SUMS.txt já presente')
+          PY
+          git status --short
+          git config user.name "Munhrar"
+          git config user.email "Munhrar@users.noreply.github.com"
+          git add -A
+          git diff --cached --stat
+          git commit -m "Merlin Driver 1.4.0: multi-contas (duas contas Telegram, Drive multi-conta, Freya desligada por padrão)" -m "Código testado no repositório privado de teste (commit 5469b7a). Sincronizado do pacote aprovado, preservando secrets/configuração do oficial."
+          git push origin main

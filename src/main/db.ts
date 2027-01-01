@@ -1,6 +1,8 @@
 // Cache local (SQLite via node:sqlite, embutido no Node 24 do Electron 45).
 // O canal do Telegram e a fonte da verdade; este banco e reconstruivel.
 const { DatabaseSync } = require('node:sqlite');
+import { copyFileSync, existsSync } from 'node:fs';
+import { suffixedPath } from './accounts';
 
 export interface FileRow {
   id: string;
@@ -35,6 +37,7 @@ export interface PartRow {
 export interface HeadInput {
   id: string;
   path: string;
+  provider?: string;
   size: number;
   sha256: string;
   mtime: number;
@@ -67,7 +70,7 @@ export class IndexDb {
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS files (
         id TEXT PRIMARY KEY,
-        path TEXT UNIQUE NOT NULL,
+        path TEXT NOT NULL,
         size INTEGER NOT NULL,
         sha256 TEXT NOT NULL,
         mtime INTEGER NOT NULL,
@@ -105,6 +108,49 @@ export class IndexDb {
     // OneDrive foi removido na v1.3.3: limpa registros orfaos do indice
     // (nenhum usuario real chegou a ter arquivos dele; nada remoto e tocado).
     this.db.exec("DELETE FROM files WHERE provider = 'onedrive'");
+    this.migrateProviderPathUnique(file);
+  }
+
+  // Multi-contas (v1.4.0): unicidade passa de path global para (provider, path).
+  // Backup do arquivo ANTES (index.db.bak-1.3.4, uma vez) e idempotente:
+  // se a tabela ja tem UNIQUE(provider, path), nada acontece.
+  private migrateProviderPathUnique(file: string): void {
+    const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'").get();
+    const sql = String(row?.sql || '');
+    if (/UNIQUE\s*\(\s*provider\s*,\s*path\s*\)/i.test(sql)) return;
+    if (!/path\s+TEXT\s+UNIQUE/i.test(sql) && sql) {
+      // tabela nova ja criada sem unique global: garante o indice composto
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS files_provider_path ON files(provider, path)');
+      return;
+    }
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignora */ }
+    const bak = file + '.bak-1.3.4';
+    if (file !== ':memory:' && existsSync(file) && !existsSync(bak)) {
+      try { copyFileSync(file, bak); } catch { /* melhor esforco: migracao segue */ }
+    }
+    this.db.exec(`
+      BEGIN;
+      CREATE TABLE files_new (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        mtime INTEGER NOT NULL,
+        parts INTEGER NOT NULL,
+        complete INTEGER NOT NULL DEFAULT 0,
+        head_msg_id INTEGER NOT NULL DEFAULT 0,
+        provider TEXT NOT NULL DEFAULT 'telegram',
+        remote_id TEXT NOT NULL DEFAULT '',
+        remote_rev TEXT NOT NULL DEFAULT '',
+        trashed INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(provider, path)
+      );
+      INSERT OR IGNORE INTO files_new (id, path, size, sha256, mtime, parts, complete, head_msg_id, provider, remote_id, remote_rev, trashed)
+        SELECT id, path, size, sha256, mtime, parts, complete, head_msg_id, provider, remote_id, remote_rev, trashed FROM files;
+      DROP TABLE files;
+      ALTER TABLE files_new RENAME TO files;
+      COMMIT;
+    `);
   }
 
   close(): void {
@@ -147,28 +193,33 @@ export class IndexDb {
     }
   }
 
-  // Insere/atualiza o cabecalho. Se ja existir outro arquivo com o mesmo caminho, o antigo e removido
-  // (o mais recente vence). Devolve o id antigo substituido, se houver.
-  upsertHead(h: HeadInput): { oldId: string | null; complete: boolean } {
-    const existing = this.db.prepare('SELECT id FROM files WHERE path = ?').get(h.path);
-    let oldId: string | null = null;
-    if (existing && String(existing.id) !== h.id) {
-      oldId = String(existing.id);
-      this.db.prepare('DELETE FROM parts WHERE file_id = ?').run(oldId);
-      this.db.prepare('DELETE FROM files WHERE id = ?').run(oldId);
+  // Insere/atualiza o cabecalho dentro da conta/provedor. Colisao de caminho
+  // na MESMA conta com outro id ganha sufixo visivel ("nome (2).ext"), nunca
+  // sobrescreve em silencio; caminho igual em OUTRA conta convive.
+  // Devolve o caminho final usado.
+  upsertHead(h: HeadInput): { oldId: string | null; complete: boolean; path: string } {
+    const provider = h.provider || 'telegram';
+    let path = h.path;
+    const clash = this.getFileByPath(path, provider);
+    if (clash && clash.id !== h.id) {
+      for (let n = 2; n < 10000; n++) {
+        const cand = suffixedPath(h.path, n);
+        const c = this.getFileByPath(cand, provider);
+        if (!c || c.id === h.id) { path = cand; break; }
+      }
     }
     const complete = this.isComplete(h.id, h.parts) ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO files (id, path, size, sha256, mtime, parts, complete, head_msg_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO files (id, path, size, sha256, mtime, parts, complete, head_msg_id, provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            path = excluded.path, size = excluded.size, sha256 = excluded.sha256,
            mtime = excluded.mtime, parts = excluded.parts, complete = excluded.complete,
-           head_msg_id = excluded.head_msg_id`,
+           head_msg_id = excluded.head_msg_id, provider = excluded.provider`,
       )
-      .run(h.id, h.path, h.size, h.sha256, h.mtime, h.parts, complete, h.headMsgId);
-    return { oldId, complete };
+      .run(h.id, path, h.size, h.sha256, h.mtime, h.parts, complete, h.headMsgId, provider);
+    return { oldId: null, complete: !!complete, path };
   }
 
   // Renomeacao logica: muda o caminho no indice (a persistencia no Telegram e feita
@@ -182,8 +233,10 @@ export class IndexDb {
     this.db.prepare('DELETE FROM files WHERE id = ?').run(id);
   }
 
-  getFileByPath(path: string): FileRow | null {
-    const row = this.db.prepare('SELECT * FROM files WHERE path = ?').get(path);
+  getFileByPath(path: string, provider?: string): FileRow | null {
+    const row = provider
+      ? this.db.prepare('SELECT * FROM files WHERE path = ? AND provider = ?').get(path, provider)
+      : this.db.prepare('SELECT * FROM files WHERE path = ?').get(path);
     return row ? this.mapFile(row) : null;
   }
 
@@ -216,10 +269,10 @@ export class IndexDb {
       .map((r: any) => this.mapFile(r));
   }
 
-  getPartByMsgId(msgId: number, src: 'main' | 'idx'): PartRow | null {
-    const r: any = this.db
-      .prepare('SELECT * FROM parts WHERE msg_id = ? AND src = ? ORDER BY idx LIMIT 1')
-      .get(msgId, src);
+  getPartByMsgId(msgId: number, src: 'main' | 'idx', provider?: string): PartRow | null {
+    const r: any = provider
+      ? this.db.prepare('SELECT parts.* FROM parts JOIN files ON files.id = parts.file_id WHERE parts.msg_id = ? AND parts.src = ? AND files.provider = ? ORDER BY parts.idx LIMIT 1').get(msgId, src, provider)
+      : this.db.prepare('SELECT * FROM parts WHERE msg_id = ? AND src = ? ORDER BY idx LIMIT 1').get(msgId, src);
     if (!r) return null;
     return {
       fileId: String(r.file_id),
@@ -267,19 +320,26 @@ export class IndexDb {
   }
 
   // Arquivo de provedor externo: id local estavel "<provider>:<remoteId>", sem partes.
-  upsertExternal(f: { provider: string; remoteId: string; path: string; size: number; mtime: number; rev: string; sha256?: string; trashed?: boolean }): { oldPath: string | null } {
+  upsertExternal(f: { provider: string; remoteId: string; path: string; size: number; mtime: number; rev: string; sha256?: string; trashed?: boolean }): { oldPath: string | null; path: string } {
     const id = `${f.provider}:${f.remoteId}`;
     const prev = this.getFileById(id);
-    const clash = this.getFileByPath(f.path);
-    if (clash && clash.id !== id) this.removeFile(clash.id);
+    let path = f.path;
+    const clash = this.getFileByPath(path, f.provider);
+    if (clash && clash.id !== id) {
+      for (let n = 2; n < 10000; n++) {
+        const cand = suffixedPath(f.path, n);
+        const c = this.getFileByPath(cand, f.provider);
+        if (!c || c.id === id) { path = cand; break; }
+      }
+    }
     this.db.prepare(
       `INSERT INTO files (id, path, size, sha256, mtime, parts, complete, head_msg_id, provider, remote_id, remote_rev, trashed)
        VALUES (?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET path=excluded.path, size=excluded.size, sha256=excluded.sha256,
          mtime=excluded.mtime, complete=1, provider=excluded.provider, remote_id=excluded.remote_id,
          remote_rev=excluded.remote_rev, trashed=excluded.trashed`,
-    ).run(id, f.path, f.size, f.sha256 || '', f.mtime, f.provider, f.remoteId, f.rev || '', f.trashed ? 1 : 0);
-    return { oldPath: prev && prev.path !== f.path ? prev.path : null };
+    ).run(id, path, f.size, f.sha256 || '', f.mtime, f.provider, f.remoteId, f.rev || '', f.trashed ? 1 : 0);
+    return { oldPath: prev && prev.path !== path ? prev.path : null, path };
   }
 
   listByProvider(provider: string): FileRow[] {
@@ -290,10 +350,26 @@ export class IndexDb {
     this.db.prepare('UPDATE files SET trashed = ? WHERE id = ?').run(trashed ? 1 : 0, id);
   }
 
-  clearIndex(): void {
-    // reconstruir o indice e operacao do Telegram; arquivos de outros provedores ficam
-    this.db.exec("DELETE FROM parts; DELETE FROM files WHERE provider = 'telegram'; DELETE FROM meta WHERE key IN ('cursor','idxCursor','updateManifest','manifestMsgId');");
-    this.setMeta('cursor', '0');
-    if (this.getMeta('idxCursor') !== null) this.setMeta('idxCursor', '0');
+  // Limpa o indice de UMA conta (padrao: Telegram principal, comportamento
+  // antigo). Outras contas nao sao tocadas.
+  clearIndex(provider = 'telegram'): void {
+    const rows = this.db.prepare('SELECT id FROM files WHERE provider = ?').all(provider);
+    const delPart = this.db.prepare('DELETE FROM parts WHERE file_id = ?');
+    for (const r of rows) delPart.run(String(r.id));
+    this.db.prepare('DELETE FROM files WHERE provider = ?').run(provider);
+    if (provider === 'telegram') {
+      this.db.exec("DELETE FROM meta WHERE key IN ('cursor','idxCursor','updateManifest','manifestMsgId');");
+      this.setMeta('cursor', '0');
+      if (this.getMeta('idxCursor') !== null) this.setMeta('idxCursor', '0');
+    } else {
+      this.db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(`cursor:${provider}`, `idxCursor:${provider}`);
+    }
+  }
+
+  // Remove todos os registros locais de uma conta (desconectar/excluir so ela).
+  removeProviderFiles(provider: string): string[] {
+    const rows = this.listByProvider(provider);
+    for (const r of rows) this.removeFile(r.id);
+    return rows.map((r) => r.path);
   }
 }

@@ -9,17 +9,26 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import QRCode from 'qrcode';
 import { CfBridge, type FetchRequest, type PlaceholderItem, type PlaceholderStat } from './cf';
 import {
-  clearProviderTokens, clearSession, loadApiConfig, loadProviderTokens, loadSession, loadSettings,
+  accountSessionFile, clearProviderTokens, clearSession, loadApiConfig, loadProviderTokens, loadSession, loadSettings,
   saveProviderTokens, saveSession, saveSettings, sessionStorageSecure, userDataDir,
   type ApiConfig, type Settings,
 } from './config';
-import { createProviders, PROVIDER_CATALOG } from './providers/registry';
+import { createProvider, createProviders, PROVIDER_CATALOG } from './providers/registry';
+import {
+  accountForRel, folderForAccount, isDriveId, isMainAccount, isTelegramId, kindOfId, nextAccountId,
+  prefixedFileId, stripAccountFolder, uniqueFolder, withAccountFolder,
+  type AccountEntry,
+} from './accounts';
 import type { ProviderQuota, StorageProvider } from './providers/types';
 import { IndexDb, type FileRow, type PartRow } from './db';
 import {
   CHANNEL_TITLE, humanError, partMax, TelegramService,
   type HistoryMessage, type HistoryPartDoc, type UserInfo,
 } from './telegram';
+import { TelegramAccount, type AuthSnapshot } from './telegram-account';
+import {
+  AVISO_PRIVACIDADE_FREYA_MERLIN, criarFreyaNuvemMerlin, type FreyaNuvemMerlin,
+} from './freya-nuvem-merlin';
 import { CATEGORY_ORDER, categoryForFile, categoryPathForFile, categoryRank, isCategoryName } from './categorize';
 import {
   compareVersions, decideAutoUpdate, isInternalPath, parseInstallerName, parseUpdateManifest, updateFilePath,
@@ -49,18 +58,7 @@ export type CoreEvent =
   | { type: 'toast'; kind: 'info' | 'ok' | 'error'; message: string }
   | { type: 'upload'; rel: string; label: string; purpose: 'import' | 'update'; phase: 'hash' | 'upload' | 'done' | 'error'; done: number; total: number; index: number; count: number; message?: string };
 
-export interface AuthSnapshot {
-  qrUrl: string | null;
-  qrDataUrl: string | null;
-  qrExpires: number;
-  qrActive: boolean;
-  waitingPassword: boolean;
-  passwordHint: string;
-  passwordScope: 'qr' | 'phone' | '';
-  waitingCode: boolean;
-  codeViaApp: boolean;
-  phone: string;
-}
+export type { AuthSnapshot } from './telegram-account';
 
 export interface FileView {
   id: string;
@@ -81,6 +79,9 @@ export interface FileView {
 export interface ProviderView {
   id: string;
   label: string;
+  kind: string;
+  folder: string;
+  isMain: boolean;
   configured: boolean;
   connected: boolean;
   accountLabel: string;
@@ -167,6 +168,8 @@ export interface UiState {
   drive: VirtualDriveInfo | null;
   web: WebPanelStatus & { token: string };
   providers: ProviderView[];
+  authAccountId: string;
+  freya: { ligada: boolean; avisoAceito: boolean; aviso: string };
   defaultProvider: string;
   categoryProviders: Record<string, string>;
 }
@@ -310,10 +313,19 @@ export class MerlinCore {
   settings: Settings;
   api: ApiConfig | null = null;
   apiError = '';
-  tg: TelegramService | null = null;
+  // contas Telegram simultaneas (multi-contas): principal "telegram" no
+  // layout legado + extras "telegram-2"... cada uma com servico, canais,
+  // cursores, sessao e FLOOD_WAIT proprios. `account` = principal.
+  private telegramAccounts = new Map<string, TelegramAccount>();
+  private authTargetId = 'telegram';
+  get account(): TelegramAccount { return this.telegramAccounts.get('telegram')!; }
   cf = new CfBridge();
-  loggedIn = false;
-  user: UserInfo | null = null;
+  get tg(): TelegramService | null { return this.account.service; }
+  set tg(v: TelegramService | null) { this.account.service = v; }
+  get loggedIn(): boolean { return this.account.loggedIn; }
+  set loggedIn(v: boolean) { this.account.loggedIn = v; }
+  get user(): UserInfo | null { return this.account.user; }
+  set user(v: UserInfo | null) { this.account.user = v; }
   helperReady = false;
   helperError = '';
   syncing = false;
@@ -329,22 +341,15 @@ export class MerlinCore {
   private getWindow: () => BrowserWindow | null = () => null;
   private stateTimer: NodeJS.Timeout | null = null;
 
-  // auth
-  private authAbort: AbortController | null = null;
-  private authFlow: 'qr' | 'phone' | 'none' = 'none';
-  private pendingPwResolve: ((pwd: string) => void) | null = null;
-  private auth: AuthSnapshot = {
-    qrUrl: null,
-    qrDataUrl: null,
-    qrExpires: 0,
-    qrActive: false,
-    waitingPassword: false,
-    passwordHint: '',
-    passwordScope: '',
-    waitingCode: false,
-    codeViaApp: false,
-    phone: '',
-  };
+  // auth (estado na conta)
+  private get authAbort(): AbortController | null { return this.account.authAbort; }
+  private set authAbort(v: AbortController | null) { this.account.authAbort = v; }
+  private get authFlow(): 'qr' | 'phone' | 'none' { return this.account.authFlow; }
+  private set authFlow(v: 'qr' | 'phone' | 'none') { this.account.authFlow = v; }
+  private get pendingPwResolve(): ((pwd: string) => void) | null { return this.account.pendingPwResolve; }
+  private set pendingPwResolve(v: ((pwd: string) => void) | null) { this.account.pendingPwResolve = v; }
+  private get auth(): AuthSnapshot { return this.account.auth; }
+  private set auth(v: AuthSnapshot) { this.account.auth = v; }
 
   // importacao
   private uploading = false;
@@ -373,11 +378,13 @@ export class MerlinCore {
   // unidade virtual no Explorer e sincronizacao periodica (arquivos enviados pelo Telegram)
   private driveInfo: VirtualDriveInfo | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
-  private indexRecordMsgs = new Map<string, number>(); // fileId -> msgId do registro k:"m" no canal de indice
-  private manifestMsgId = 0;
-  private indexLookupDone = false; // ja procurou canal de indice existente nesta sessao
-  private mainDocsCache = new Map<number, HistoryPartDoc>();
-  private indexDocsCache = new Map<number, HistoryPartDoc>();
+  private get indexRecordMsgs(): Map<string, number> { return this.account.indexRecordMsgs; }
+  private get manifestMsgId(): number { return this.account.manifestMsgId; }
+  private set manifestMsgId(v: number) { this.account.manifestMsgId = v; }
+  private get indexLookupDone(): boolean { return this.account.indexLookupDone; }
+  private set indexLookupDone(v: boolean) { this.account.indexLookupDone = v; }
+  private get mainDocsCache(): Map<number, HistoryPartDoc> { return this.account.mainDocsCache; }
+  private get indexDocsCache(): Map<number, HistoryPartDoc> { return this.account.indexDocsCache; }
   // observador da pasta local: arquivos/pastas criados pelo Explorer sobem automaticamente
   private localWatchTimer: NodeJS.Timeout | null = null;
   private localFsWatcher: FSWatcher | null = null;
@@ -390,6 +397,7 @@ export class MerlinCore {
   private lastLocalDirsSig = '';
   // provedores externos (Google Drive e futuros via registry)
   private providers = new Map<string, StorageProvider>();
+  private freyaClient: FreyaNuvemMerlin | null = null;
   private providerQuota = new Map<string, ProviderQuota>();
   private providerErrors = new Map<string, string>();
   private lastProviderSyncAt = 0;
@@ -397,6 +405,19 @@ export class MerlinCore {
   constructor() {
     this.settings = loadSettings();
     this.db = new IndexDb(join(userDataDir(), 'index.db'));
+    // Contas: principal com mesmos settings/cursores/sessao de antes;
+    // extras com canais na entrada da conta, cursores cursor:<id> e
+    // sessao provider-<id>.bin. Nada muda para quem tem uma conta so.
+    this.ensureAccountEntries();
+    for (const entry of this.settings.accounts.filter((a) => a.kind === 'telegram')) {
+      this.telegramAccounts.set(entry.id, this.makeTelegramAccount(entry));
+    }
+    if (!this.telegramAccounts.has('telegram')) {
+      const entry = this.ensureEntry('telegram');
+      this.telegramAccounts.set('telegram', this.makeTelegramAccount(entry));
+    }
+    // provedores Drive extras ja conhecidos (google-drive-2...)
+    // (instanciados abaixo, junto do principal, via registry)
     try {
       this.api = loadApiConfig();
     } catch (e: any) {
@@ -420,6 +441,21 @@ export class MerlinCore {
           async (url) => { await shell.openExternal(url); },
         ).map((p) => [p.id, p] as const),
       );
+      for (const entry of this.settings.accounts.filter((a) => a.kind === 'google-drive' && a.id !== 'google-drive')) {
+        if (this.providers.has(entry.id)) continue;
+        try {
+          this.providers.set(entry.id, createProvider(entry.id, {
+            googleClientId: this.api?.google_client_id,
+            googleClientSecret: this.api?.google_client_secret,
+          }, {
+            load: (id) => loadProviderTokens(id),
+            save: (id, t) => saveProviderTokens(id, t),
+            clear: (id) => clearProviderTokens(id),
+          }, async (url) => { await shell.openExternal(url); }));
+        } catch (e: any) {
+          this.providerErrors.set(entry.id, `Conta indisponível nesta abertura: ${String(e?.message || e)}`);
+        }
+      }
     } catch (e: any) {
       // Provedor externo quebrado nao pode derrubar o app: segue so com Telegram
       // e o erro aparece como aviso no cartao de provedores.
@@ -437,6 +473,147 @@ export class MerlinCore {
       restore: (rel) => this.restoreFile(rel),
       deletePermanent: (rel) => this.deleteFilePermanent(rel),
     });
+  }
+
+  // ---------- contas simultaneas ----------
+  private ensureAccountEntries(): void {
+    const has = (id: string) => this.settings.accounts.some((a) => a.id === id);
+    if (!has('telegram')) this.settings.accounts.unshift({ id: 'telegram', kind: 'telegram', label: '', folder: '', channel: null, indexChannel: null });
+    if (!has('google-drive')) this.settings.accounts.push({ id: 'google-drive', kind: 'google-drive', label: '', folder: '', channel: null, indexChannel: null });
+  }
+  private ensureEntry(id: string): AccountEntry {
+    this.ensureAccountEntries();
+    let e = this.settings.accounts.find((a) => a.id === id);
+    if (!e) {
+      const kind = kindOfId(id) || 'telegram';
+      e = { id, kind, label: '', folder: '', channel: null, indexChannel: null };
+      this.settings.accounts.push(e);
+    }
+    return e;
+  }
+  private entryOf(id: string): AccountEntry | null {
+    return this.settings.accounts.find((a) => a.id === id) || null;
+  }
+  private makeTelegramAccount(entry: AccountEntry): TelegramAccount {
+    const id = entry.id;
+    const main = id === 'telegram';
+    return new TelegramAccount(id, {
+      getChannel: () => (main ? this.settings.channel : this.entryOf(id)?.channel || null),
+      setChannel: (ref) => { if (main) this.settings.channel = ref; else this.ensureEntry(id).channel = ref; },
+      getIndexChannel: () => (main ? this.settings.indexChannel : this.entryOf(id)?.indexChannel || null),
+      setIndexChannel: (ref) => { if (main) this.settings.indexChannel = ref; else this.ensureEntry(id).indexChannel = ref; },
+      getCursor: () => Number(this.db.getMeta(main ? 'cursor' : `cursor:${id}`) || '0') || 0,
+      setCursor: (v) => this.db.setMeta(main ? 'cursor' : `cursor:${id}`, String(v)),
+      getIdxCursor: () => Number(this.db.getMeta(main ? 'idxCursor' : `idxCursor:${id}`) || '0') || 0,
+      setIdxCursor: (v) => this.db.setMeta(main ? 'idxCursor' : `idxCursor:${id}`, String(v)),
+      loadSession: () => loadSession(accountSessionFile(id)),
+      saveSession: (sess) => saveSession(sess, accountSessionFile(id)),
+      clearSession: () => clearSession(accountSessionFile(id)),
+    });
+  }
+  private telegramAccount(id: string): TelegramAccount {
+    let acct = this.telegramAccounts.get(id);
+    if (!acct) {
+      acct = this.makeTelegramAccount(this.ensureEntry(id));
+      this.telegramAccounts.set(id, acct);
+    }
+    return acct;
+  }
+  private anyTelegramConnected(): boolean {
+    for (const a of this.telegramAccounts.values()) if (a.loggedIn) return true;
+    return false;
+  }
+  private anyConnected(): boolean {
+    return this.anyTelegramConnected() || this.anyExternalConnected();
+  }
+  // Rotulo/pasta da conta apos login/conexao: pasta "Arquivos do <telefone>"
+  // ou "Email <endereco>", unica entre contas, criada na raiz escolhida.
+  private async registerAccountFolder(id: string, label: string): Promise<void> {
+    const entry = this.ensureEntry(id);
+    if (label) entry.label = label;
+    if (entry.label && !entry.folder) {
+      const taken = this.settings.accounts.filter((a) => a.id !== id).map((a) => a.folder).filter(Boolean);
+      entry.folder = uniqueFolder(folderForAccount(entry.kind, entry.label), taken);
+    }
+    saveSettings(this.settings);
+    if (entry.folder && this.settings.rootPath) {
+      await fsp.mkdir(join(this.settings.rootPath, entry.folder), { recursive: true }).catch(() => undefined);
+    }
+  }
+  // Nova conta Telegram (botao na tela; login QR/telefone em seguida).
+  addTelegramAccount(): { ok: boolean; id?: string; message?: string } {
+    const id = nextAccountId('telegram', this.settings.accounts.map((a) => a.id));
+    const entry = this.ensureEntry(id);
+    entry.label = ''; entry.folder = ''; entry.channel = null; entry.indexChannel = null;
+    this.telegramAccount(id);
+    this.authTargetId = id;
+    saveSettings(this.settings);
+    this.emit({ type: 'state' });
+    return { ok: true, id };
+  }
+  // Nova conta Google Drive: cria o provedor e abre a autorizacao no navegador.
+  async addDriveAccount(): Promise<{ ok: boolean; id?: string; message?: string }> {
+    const id = nextAccountId('google-drive', this.settings.accounts.map((a) => a.id));
+    this.ensureEntry(id);
+    saveSettings(this.settings);
+    const res = await this.connectProvider(id);
+    if (!res.ok) {
+      // nao deixa conta fantasma se a autorizacao falhar/cancelar
+      this.settings.accounts = this.settings.accounts.filter((a) => a.id !== id);
+      this.providers.delete(id);
+      saveSettings(this.settings);
+      this.emit({ type: 'state' });
+      return { ok: false, message: res.message };
+    }
+    return { ok: true, id };
+  }
+  // Desconecta/exclui SO a conta escolhida: sessao/token, canais, registros
+  // locais e placeholders dela. Arquivos remotos e as outras contas ficam.
+  async disconnectAccount(id: string): Promise<{ ok: boolean; message?: string }> {
+    try {
+      const entry = this.entryOf(id);
+      const paths = this.db.removeProviderFiles(id);
+      for (const rel of paths) {
+        if (this.settings.pinned.includes(rel)) this.settings.pinned = this.settings.pinned.filter((x) => x !== rel);
+        if (IS_WINDOWS && this.cf.ready) await this.cf.remove(rel).catch(() => undefined);
+        else if (this.settings.rootPath) { const full = safeJoin(this.settings.rootPath, rel); if (full) await fsp.unlink(full).catch(() => undefined); }
+      }
+      if (isTelegramId(id)) {
+        const acct = this.telegramAccount(id);
+        if (acct.authAbort) acct.authAbort.abort();
+        if (acct.service) { await acct.service.logout().catch(() => undefined); await acct.service.destroy().catch(() => undefined); }
+        acct.service = null; acct.loggedIn = false; acct.user = null;
+        acct.clearSession();
+        acct.channel = null; acct.indexChannel = null;
+        acct.indexLookupDone = false; acct.indexRecordMsgs.clear(); acct.manifestMsgId = 0;
+        acct.mainDocsCache.clear(); acct.indexDocsCache.clear();
+        this.db.clearIndex(id);
+      } else if (isDriveId(id)) {
+        const p = this.providers.get(id);
+        if (p) await p.disconnect().catch(() => undefined);
+        clearProviderTokens(id);
+        this.providerQuota.delete(id);
+        if (id !== 'google-drive') this.providers.delete(id);
+      } else return { ok: false, message: 'Conta desconhecida.' };
+      if (this.settings.defaultProvider === id) this.settings.defaultProvider = 'telegram';
+      for (const k of Object.keys(this.settings.categoryProviders)) {
+        if (this.settings.categoryProviders[k] === id) delete this.settings.categoryProviders[k];
+      }
+      if (entry && !isMainAccount(id)) {
+        // pasta da conta: remove so se ficar vazia (nunca apaga arquivo do usuario)
+        if (entry.folder && this.settings.rootPath) {
+          await fsp.rmdir(join(this.settings.rootPath, entry.folder)).catch(() => undefined);
+        }
+        this.settings.accounts = this.settings.accounts.filter((a) => a.id !== id);
+        this.telegramAccounts.delete(id);
+      } else if (entry) { entry.channel = null; entry.indexChannel = null; }
+      if (this.authTargetId === id) this.authTargetId = 'telegram';
+      saveSettings(this.settings);
+      this.emit({ type: 'state' });
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, message: humanError(e) };
+    }
   }
 
   setEmitter(fn: (evt: CoreEvent) => void): void {
@@ -547,31 +724,27 @@ export class MerlinCore {
     this.emit({ type: 'state' });
   }
 
-  private indexRef() {
-    return this.settings.indexChannel;
-  }
-
-  private async getChunkWithRefresh(part: PartRow, offset: number, limit: number): Promise<Buffer> {
+  private async getChunkWithRefresh(part: PartRow, offset: number, limit: number, acct: TelegramAccount = this.account): Promise<Buffer> {
     const loc = {
       docId: part.docId, accessHash: part.accessHash, fileRef: part.fileRef, dcId: part.dcId,
       kind: part.kind, thumb: part.thumb,
     };
     try {
-      return await this.tg!.getFileChunk(loc, offset, limit);
+      return await acct.call(() => acct.service!.getFileChunk(loc, offset, limit));
     } catch (e: any) {
       const m = String(e?.errorMessage || e?.message || '');
       if (/FILE_REFERENCE_(EXPIRED|INVALID)/.test(m)) {
-        if (part.src === 'idx' && !this.settings.indexChannel) throw e;
-        const fresh = await this.tg!.refreshPartLocation(part.msgId, part.src === 'idx' ? this.settings.indexChannel : this.settings.channel);
+        if (part.src === 'idx' && !acct.indexChannel) throw e;
+        const fresh = await acct.call(() => acct.service!.refreshPartLocation(part.msgId, part.src === 'idx' ? acct.indexChannel : acct.channel));
         if (fresh) {
           this.db.updatePartLocation(part.fileId, part.idx, {
             accessHash: fresh.accessHash, fileRef: fresh.fileRef, docId: fresh.docId, dcId: fresh.dcId,
             thumb: fresh.thumb ?? '', kind: fresh.kind ?? 'doc',
           });
-          return await this.tg!.getFileChunk({
+          return await acct.call(() => acct.service!.getFileChunk({
             docId: fresh.docId, accessHash: fresh.accessHash, fileRef: fresh.fileRef, dcId: fresh.dcId,
             kind: fresh.kind, thumb: fresh.thumb,
-          }, offset, limit);
+          }, offset, limit));
         }
       }
       throw e;
@@ -621,13 +794,14 @@ export class MerlinCore {
   // Le uma faixa [offset, offset+length) do arquivo guardado no Telegram, entregando pedacos de ate SEND_CHUNK.
   // O callback pode devolver false para interromper (cancelamento/erro tratado fora).
   private async streamFileRange(file: FileRow, offset: number, length: number, onChunk: (piece: Buffer) => Promise<boolean | void> | boolean | void): Promise<void> {
-    if (file.provider && file.provider !== 'telegram') {
+    if (file.provider && isDriveId(file.provider)) {
       const provider = this.providers.get(file.provider);
-      if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado. Conecte o provedor para baixar este arquivo.`);
+      if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado. Conecte a conta para baixar este arquivo.`);
       await provider.downloadRange(file.remoteId, offset, length, onChunk);
       return;
     }
-    if (!this.tg) throw new Error('Telegram desconectado.');
+    const acct = this.telegramAccount(isTelegramId(file.provider || '') ? file.provider : 'telegram');
+    if (!acct.service || !acct.loggedIn) throw new Error(`${this.providerLabel(acct.id)} desconectado. Conecte a conta para baixar este arquivo.`);
     const parts = this.db.getParts(file.id);
     const needStart = offset;
     const needEnd = offset + length;
@@ -643,7 +817,7 @@ export class MerlinCore {
       let remain = e - s;
       while (remain > 0) {
         const aligned = local - (local % WINDOW);
-        const chunk = await this.getChunkWithRefresh(part, aligned, WINDOW);
+        const chunk = await this.getChunkWithRefresh(part, aligned, WINDOW, acct);
         const inChunk = local - aligned;
         const avail = Math.min(chunk.length - inChunk, remain);
         if (avail <= 0) throw new Error('resposta vazia do Telegram');
@@ -687,39 +861,43 @@ export class MerlinCore {
       void this.mountVirtualDrive();
       this.startLocalWatcher();
     }
-    if (this.settings.rootPath && this.anyExternalConnected()) {
+    if (this.settings.rootPath && (this.anyExternalConnected() || this.settings.accounts.some((a) => a.kind === 'telegram'))) {
       this.ensurePollTimer();
       void this.startWebPanelIfEnabled();
       void this.syncNow();
     }
     if (!this.api) return;
-    const session = loadSession();
-    if (!session) return;
-    const tg = new TelegramService(this.api.api_id, this.api.api_hash, session);
-    try {
-      const ok = await tg.isAuthorized();
-      if (ok) {
-        this.tg = tg;
-        this.loggedIn = true;
-        this.user = tg.me;
-        void this.startWebPanelIfEnabled();
-        this.emit({ type: 'state' });
-        void this.startServices();
-      } else {
-        await tg.disconnect();
+    // Todas as contas Telegram com sessao salva entram juntas.
+    for (const acct of Array.from(this.telegramAccounts.values())) {
+      const session = acct.loadSession();
+      if (!session) continue;
+      const tg = acct.createService(this.api.api_id, this.api.api_hash, session);
+      try {
+        const ok = await tg.isAuthorized();
+        if (ok) {
+          acct.service = tg;
+          acct.loggedIn = true;
+          acct.user = tg.me;
+          if (tg.me) await this.registerAccountFolder(acct.id, tg.me.phone || (tg.me.username ? '@' + tg.me.username : tg.me.firstName));
+          void this.startWebPanelIfEnabled();
+          this.emit({ type: 'state' });
+        } else {
+          await tg.disconnect();
+        }
+      } catch (e: any) {
+        this.log(`Sessao salva invalida (${acct.id}): ` + humanError(e));
+        await tg.disconnect().catch(() => undefined);
       }
-    } catch (e: any) {
-      this.log('Sessao salva invalida: ' + humanError(e));
-      await tg.disconnect().catch(() => undefined);
     }
+    if (this.anyTelegramConnected()) void this.startServices();
   }
 
   private async devInit(): Promise<void> {
     this.loggedIn = true;
     void this.startWebPanelIfEnabled();
     this.user = { id: '0', firstName: 'Dev', lastName: 'Mock', username: 'dev' };
-    if (!this.settings.channel) {
-      this.settings.channel = { id: '0', accessHash: '0', title: 'Merlin Driver (dev)' };
+    if (!this.account.channel) {
+      this.account.channel = { id: '0', accessHash: '0', title: 'Merlin Driver (dev)' };
       saveSettings(this.settings);
     }
     if (!this.settings.rootPath) {
@@ -764,26 +942,26 @@ export class MerlinCore {
     void this.syncNow();
   }
 
-  private resetAuthSnapshot(): void {
-    this.auth = {
+  private resetAuthSnapshot(acct: TelegramAccount = this.account): void {
+    acct.auth = {
       qrUrl: null, qrDataUrl: null, qrExpires: 0, qrActive: false, waitingPassword: false,
       passwordHint: '', passwordScope: '', waitingCode: false, codeViaApp: false, phone: '',
     };
   }
 
-  private async finishLogin(user: UserInfo): Promise<void> {
-    if (!this.tg) return;
+  private async finishLogin(user: UserInfo, acct: TelegramAccount = this.account): Promise<void> {
+    if (!acct.service) return;
     try {
-      saveSession(this.tg.sessionString);
+      acct.saveSession(acct.service.sessionString);
     } catch (e: any) {
-      // sem o cofre do sistema a sessao vale so ate fechar o app
       this.log('Aviso ao salvar sessao: ' + String(e?.message || e));
       this.emit({ type: 'toast', kind: 'error', message: 'Login ok, mas a sessão não pôde ser guardada no cofre do sistema. Você terá que entrar de novo ao reabrir.' });
     }
-    this.loggedIn = true;
-    this.user = user;
+    acct.loggedIn = true;
+    acct.user = user;
+    await this.registerAccountFolder(acct.id, user.phone || (user.username ? '@' + user.username : user.firstName));
     void this.startWebPanelIfEnabled();
-    this.resetAuthSnapshot();
+    this.resetAuthSnapshot(acct);
     this.emit({ type: 'auth:success', user });
     this.emit({ type: 'state' });
     void this.startServices();
@@ -792,14 +970,20 @@ export class MerlinCore {
   private ensurePollTimer(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
-      if ((this.loggedIn || this.anyExternalConnected()) && !this.syncing && !this.stopping && this.settings.rootPath) void this.syncNow();
+      if ((this.anyConnected()) && !this.syncing && !this.stopping && this.settings.rootPath) void this.syncNow();
     }, 15000);
   }
 
   // ---------- provedores de armazenamento ----------
   providerLabel(id: string): string {
-    if (id === 'telegram') return 'Telegram';
-    return this.providers.get(id)?.label || PROVIDER_CATALOG.find((c) => c.id === id)?.label || id;
+    const entry = this.entryOf(id);
+    const base = isTelegramId(id) ? 'Telegram' : isDriveId(id) ? 'Google Drive'
+      : this.providers.get(id)?.label || PROVIDER_CATALOG.find((c) => c.id === id)?.label || id;
+    return entry?.label ? `${base} · ${entry.label}` : base;
+  }
+  private isConnectedId(id: string): boolean {
+    if (isTelegramId(id)) return !!this.telegramAccounts.get(id)?.loggedIn;
+    return !!this.providers.get(id)?.isConnected();
   }
 
   private anyExternalConnected(): boolean {
@@ -808,23 +992,39 @@ export class MerlinCore {
   }
 
   private providerConfigured(id: string): boolean {
-    if (id === 'google-drive') return !!this.api?.google_client_id;
+    if (isDriveId(id)) return !!this.api?.google_client_id;
     return true;
   }
 
+  // Destino de envio: pasta-raiz da conta manda (nunca cruza de conta);
+  // fora dela, vale categoria/padrao como antes. Conta da pasta desconectada
+  // NAO cai para outra: o envio falha com aviso (tratado no importOne).
   providerForRel(rel: string): string {
+    const byFolder = accountForRel(normalizeRel(rel), this.settings.accounts);
+    if (byFolder) return byFolder.id;
     const top = topFolderOf(normalizeRel(rel));
     const chosen = (top && this.settings.categoryProviders[top]) || this.settings.defaultProvider || 'telegram';
-    if (chosen === 'telegram') return 'telegram';
-    const p = this.providers.get(chosen);
-    return p && p.isConnected() ? chosen : 'telegram';
+    return this.isConnectedId(chosen) ? chosen : 'telegram';
   }
 
   async connectProvider(id: string): Promise<{ ok: boolean; message?: string }> {
-    const p = this.providers.get(id);
+    let p = this.providers.get(id);
+    if (!p && isDriveId(id)) {
+      this.ensureEntry(id);
+      p = createProvider(id, {
+        googleClientId: this.api?.google_client_id,
+        googleClientSecret: this.api?.google_client_secret,
+      }, {
+        load: (pid) => loadProviderTokens(pid),
+        save: (pid, t) => saveProviderTokens(pid, t),
+        clear: (pid) => clearProviderTokens(pid),
+      }, async (url) => { await shell.openExternal(url); });
+      this.providers.set(id, p);
+    }
     if (!p) return { ok: false, message: 'Provedor desconhecido.' };
     try {
       await p.connect();
+      await this.registerAccountFolder(id, p.accountLabel() || '');
       this.providerErrors.delete(id);
       this.ensurePollTimer();
       void this.startWebPanelIfEnabled();
@@ -840,26 +1040,12 @@ export class MerlinCore {
   }
 
   async disconnectProvider(id: string): Promise<{ ok: boolean; message?: string }> {
-    const p = this.providers.get(id);
-    if (!p) return { ok: false, message: 'Provedor desconhecido.' };
-    try {
-      await p.disconnect(); // apaga o token local; arquivos remotos ficam intactos
-      this.providerQuota.delete(id);
-      if (this.settings.defaultProvider === id) this.settings.defaultProvider = 'telegram';
-      for (const k of Object.keys(this.settings.categoryProviders)) {
-        if (this.settings.categoryProviders[k] === id) delete this.settings.categoryProviders[k];
-      }
-      saveSettings(this.settings);
-      this.emit({ type: 'state' });
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, message: String(e?.message || e) };
-    }
+    return this.disconnectAccount(id);
   }
 
   setDefaultProvider(id: string): { ok: boolean; message?: string } {
-    if (id !== 'telegram' && !this.providers.get(id)?.isConnected()) {
-      return { ok: false, message: 'Conecte este provedor antes de torná-lo o padrão.' };
+    if (!this.isConnectedId(id)) {
+      return { ok: false, message: 'Conecte esta conta antes de torná-la o padrão.' };
     }
     this.settings.defaultProvider = id;
     saveSettings(this.settings);
@@ -872,8 +1058,8 @@ export class MerlinCore {
     if (!cat || cat.includes('/')) return { ok: false, message: 'Categoria inválida.' };
     if (!id) delete this.settings.categoryProviders[cat];
     else {
-      if (id !== 'telegram' && !this.providers.get(id)?.isConnected()) {
-        return { ok: false, message: 'Conecte este provedor antes de usá-lo numa categoria.' };
+      if (!this.isConnectedId(id)) {
+        return { ok: false, message: 'Conecte esta conta antes de usá-la numa categoria.' };
       }
       this.settings.categoryProviders[cat] = id;
     }
@@ -904,18 +1090,21 @@ export class MerlinCore {
         for (const rf of remote) {
           seen.add(rf.remoteId);
           const name = rf.path.split('/').pop() || rf.path;
-          let rel = rf.trashed ? `${TRASH_FOLDER}/${name}` : normalizeRel(rf.path);
+          const entry = this.entryOf(provider.id);
+          let rel = rf.trashed ? `${TRASH_FOLDER}/${name}` : withAccountFolder(normalizeRel(rf.path), entry);
           if (!rel) continue;
           const localId = `${provider.id}:${rf.remoteId}`;
           const prev = this.db.getFileById(localId);
           if (rf.trashed && prev && topFolderOf(prev.path) === TRASH_FOLDER) rel = prev.path;
-          else rel = this.uniquePath(rel, localId);
+          else if (!prev || prev.path !== rel) rel = this.uniquePath(rel, localId, provider.id);
           const changed = !prev || prev.remoteRev !== rf.rev || prev.size !== rf.size || prev.path !== rel;
-          const { oldPath } = this.db.upsertExternal({
+          const up = this.db.upsertExternal({
             provider: provider.id, remoteId: rf.remoteId, path: rel,
             size: rf.size, mtime: rf.mtime, rev: rf.rev, sha256: rf.sha256,
             trashed: !!rf.trashed,
           });
+          const oldPath = up.oldPath;
+          rel = up.path;
           if (oldPath) this.needsRecreate.add(oldPath);
           if (changed && prev) this.needsRecreate.add(rel);
           if (prev && prev.path !== rel && this.settings.pinned.includes(prev.path)) {
@@ -942,7 +1131,7 @@ export class MerlinCore {
   }
 
   async startServices(): Promise<void> {
-    if (!this.loggedIn || !this.tg) return;
+    if (!this.anyConnected()) return;
     this.ensurePollTimer();
     if (!this.settings.rootPath) {
       this.emit({ type: 'state' });
@@ -955,18 +1144,20 @@ export class MerlinCore {
   }
 
   // ---------- auth: QR ----------
-  async startQr(): Promise<void> {
+  async startQr(accountId = 'telegram'): Promise<void> {
+    const acct = this.telegramAccount(accountId);
+    this.authTargetId = accountId;
     if (!this.api) throw new Error(this.apiError || 'config ausente');
-    if (this.loggedIn) return;
-    if (this.authAbort) this.authAbort.abort();
-    const fresh = new TelegramService(this.api.api_id, this.api.api_hash, '');
-    this.tg = fresh;
+    if (acct.loggedIn) return;
+    if (acct.authAbort) acct.authAbort.abort();
+    const fresh = acct.createService(this.api.api_id, this.api.api_hash, '');
+    acct.service = fresh;
     const ac = new AbortController();
-    this.authAbort = ac;
-    this.authFlow = 'qr';
-    this.resetAuthSnapshot();
-    this.auth.qrActive = true;
-    this.auth.qrUrl = null;
+    acct.authAbort = ac;
+    acct.authFlow = 'qr';
+    this.resetAuthSnapshot(acct);
+    acct.auth.qrActive = true;
+    acct.auth.qrUrl = null;
     this.emit({ type: 'auth:status', phase: 'qr', message: 'Gerando QR Code…' });
     this.emit({ type: 'state' });
     try {
@@ -981,23 +1172,23 @@ export class MerlinCore {
           })
             .then((dataUrl: string) => {
               if (ac.signal.aborted) return;
-              this.auth.qrUrl = url;
-              this.auth.qrDataUrl = dataUrl;
-              this.auth.qrExpires = expires;
-              this.auth.qrActive = true;
+              acct.auth.qrUrl = url;
+              acct.auth.qrDataUrl = dataUrl;
+              acct.auth.qrExpires = expires;
+              acct.auth.qrActive = true;
               this.emit({ type: 'auth:qr', url, expires, dataUrl });
             })
             .catch((e: any) => this.log('QR: ' + String(e?.message || e)));
         },
         onPassword: () => {
-          if (this.authAbort !== ac) return Promise.resolve('');
+          if (acct.authAbort !== ac) return Promise.resolve('');
           return new Promise<string>((resolvePw) => {
-            this.auth.waitingPassword = true;
-            this.auth.passwordScope = 'qr';
-            this.auth.passwordHint = '';
-            this.pendingPwResolve = (pwd: string) => {
-              this.pendingPwResolve = null;
-              this.auth.waitingPassword = false;
+            acct.auth.waitingPassword = true;
+            acct.auth.passwordScope = 'qr';
+            acct.auth.passwordHint = '';
+            acct.pendingPwResolve = (pwd: string) => {
+              acct.pendingPwResolve = null;
+              acct.auth.waitingPassword = false;
               resolvePw(pwd);
             };
             this.emit({ type: 'auth:password-required', hint: '', scope: 'qr' });
@@ -1005,136 +1196,142 @@ export class MerlinCore {
           });
         },
         onPasswordError: (message) => {
-          if (this.authAbort !== ac) return;
-          this.auth.waitingPassword = false;
+          if (acct.authAbort !== ac) return;
+          acct.auth.waitingPassword = false;
           this.emit({ type: 'auth:error', message, scope: 'qr-password' });
           this.emit({ type: 'state' });
         },
         onError: (message) => {
           // retorno true encerra o loop interno do teleproto; um fluxo antigo precisa morrer calado
-          if (this.authAbort !== ac) return true;
+          if (acct.authAbort !== ac) return true;
           this.emit({ type: 'auth:error', message, scope: 'qr' });
           return ac.signal.aborted;
         },
         abortSignal: ac.signal,
       });
       if (ac.signal.aborted) return;
-      this.authAbort = null;
-      this.authFlow = 'none';
-      await this.finishLogin(user);
+      acct.authAbort = null;
+      acct.authFlow = 'none';
+      await this.finishLogin(user, acct);
     } catch (e: any) {
       // Um fluxo antigo cancelado nao pode mexer no estado de um fluxo novo.
-      if (this.authAbort !== ac) return;
+      if (acct.authAbort !== ac) return;
       if (ac.signal.aborted || e?.name === 'AbortError' || String(e?.message) === 'AUTH_USER_CANCEL') {
-        this.authAbort = null;
-        this.authFlow = 'none';
-        this.resetAuthSnapshot();
+        acct.authAbort = null;
+        acct.authFlow = 'none';
+        this.resetAuthSnapshot(acct);
         this.emit({ type: 'auth:status', phase: 'idle', message: '' });
         this.emit({ type: 'state' });
         return;
       }
-      this.auth.qrActive = false;
-      this.auth.waitingPassword = false;
-      this.authAbort = null;
-      this.authFlow = 'none';
+      acct.auth.qrActive = false;
+      acct.auth.waitingPassword = false;
+      acct.authAbort = null;
+      acct.authFlow = 'none';
       this.emit({ type: 'auth:error', message: humanError(e), scope: 'qr' });
       this.emit({ type: 'auth:status', phase: 'idle', message: '' });
       this.emit({ type: 'state' });
     }
   }
 
-  cancelQr(): void {
-    if (this.authAbort) {
-      this.authAbort.abort();
-      this.authAbort = null;
+  cancelQr(accountId = 'telegram'): void {
+    const acct = this.telegramAccount(accountId);
+    if (acct.authAbort) {
+      acct.authAbort.abort();
+      acct.authAbort = null;
     }
-    if (this.pendingPwResolve) {
-      const r = this.pendingPwResolve;
-      this.pendingPwResolve = null;
+    if (acct.pendingPwResolve) {
+      const r = acct.pendingPwResolve;
+      acct.pendingPwResolve = null;
       r('');
     }
   }
 
   // ---------- auth: telefone + codigo ----------
-  async sendLoginCode(phoneRaw: string): Promise<{ isCodeViaApp: boolean }> {
+  async sendLoginCode(phoneRaw: string, accountId = 'telegram'): Promise<{ isCodeViaApp: boolean }> {
+    const acct = this.telegramAccount(accountId);
+    this.authTargetId = accountId;
     if (!this.api) throw new Error(this.apiError || 'config ausente');
-    if (!this.tg || this.authFlow !== 'phone' || !this.authAbort) {
-      if (this.authAbort) this.authAbort.abort();
-      this.tg = new TelegramService(this.api.api_id, this.api.api_hash, '');
+    if (!acct.service || acct.authFlow !== 'phone' || !acct.authAbort) {
+      if (acct.authAbort) acct.authAbort.abort();
+      acct.service = acct.createService(this.api.api_id, this.api.api_hash, '');
     }
-    this.authAbort = new AbortController();
-    this.authFlow = 'phone';
-    this.resetAuthSnapshot();
+    acct.authAbort = new AbortController();
+    acct.authFlow = 'phone';
+    this.resetAuthSnapshot(acct);
     const phone = String(phoneRaw || '').replace(/[\s()-]/g, '');
     if (!/^\+?\d{6,15}$/.test(phone)) throw new Error('Número inválido. Use o formato +55DDNNNNNNNNN.');
     let res: { isCodeViaApp: boolean };
     try {
-      res = await this.tg!.sendLoginCode(phone);
+      res = await acct.service!.sendLoginCode(phone);
     } catch (e: any) {
       throw new Error(humanError(e));
     }
-    this.auth.phone = phone;
-    this.auth.waitingCode = true;
-    this.auth.codeViaApp = res.isCodeViaApp;
+    acct.auth.phone = phone;
+    acct.auth.waitingCode = true;
+    acct.auth.codeViaApp = res.isCodeViaApp;
     this.emit({ type: 'auth:code-required', viaApp: res.isCodeViaApp });
     this.emit({ type: 'state' });
     return res;
   }
 
-  async submitLoginCode(codeRaw: string): Promise<{ needPassword: boolean }> {
-    if (!this.tg || this.authFlow !== 'phone') throw new Error('Peça um código primeiro.');
+  async submitLoginCode(codeRaw: string, accountId = 'telegram'): Promise<{ needPassword: boolean }> {
+    const acct = this.telegramAccount(accountId);
+    if (!acct.service || acct.authFlow !== 'phone') throw new Error('Peça um código primeiro.');
     const code = String(codeRaw || '').trim();
     if (!code) throw new Error('Digite o código.');
     let res: { done: boolean; user?: UserInfo; needPassword?: boolean; hint?: string };
     try {
-      res = await this.tg.submitLoginCode(code);
+      res = await acct.service.submitLoginCode(code);
     } catch (e: any) {
       throw new Error(humanError(e));
     }
     if (res.needPassword) {
-      this.auth.waitingCode = false;
-      this.auth.waitingPassword = true;
-      this.auth.passwordScope = 'phone';
-      this.auth.passwordHint = res.hint || '';
+      acct.auth.waitingCode = false;
+      acct.auth.waitingPassword = true;
+      acct.auth.passwordScope = 'phone';
+      acct.auth.passwordHint = res.hint || '';
       this.emit({ type: 'auth:password-required', hint: res.hint || '', scope: 'phone' });
       this.emit({ type: 'state' });
       return { needPassword: true };
     }
-    await this.finishLogin(res.user!);
-    this.authFlow = 'none';
+    await this.finishLogin(res.user!, acct);
+    acct.authFlow = 'none';
     return { needPassword: false };
   }
 
-  resetPhoneLogin(): void {
-    if (this.authFlow === 'phone') {
-      if (this.authAbort) this.authAbort.abort();
-      this.authAbort = null;
-      this.authFlow = 'none';
+  resetPhoneLogin(accountId = 'telegram'): void {
+    const acct = this.telegramAccount(accountId);
+    if (acct.authFlow === 'phone') {
+      if (acct.authAbort) acct.authAbort.abort();
+      acct.authAbort = null;
+      acct.authFlow = 'none';
     }
-    this.resetAuthSnapshot();
+    this.resetAuthSnapshot(acct);
     this.emit({ type: 'auth:reset' });
     this.emit({ type: 'state' });
   }
 
   // Usado tanto pela senha 2FA do login por telefone quanto pelo fluxo QR.
-  async submitPassword(password: string): Promise<void> {
+  async submitPassword(password: string, accountId = 'telegram'): Promise<void> {
+    const acct = this.telegramAccount(accountId);
     const pwd = String(password || '');
-    if (this.pendingPwResolve) {
-      const r = this.pendingPwResolve;
-      this.pendingPwResolve = null;
-      this.auth.waitingPassword = false;
+    if (acct.pendingPwResolve) {
+      const r = acct.pendingPwResolve;
+      acct.pendingPwResolve = null;
+      acct.auth.waitingPassword = false;
       this.emit({ type: 'state' });
       r(pwd);
       return;
     }
-    if (!this.tg || !this.auth.waitingPassword || this.auth.passwordScope !== 'phone') {
+    if (!acct.service || !acct.auth.waitingPassword || acct.auth.passwordScope !== 'phone') {
       throw new Error('Nenhuma senha está sendo pedida.');
     }
     try {
-      const user = await this.tg.submitPassword(pwd);
-      this.authFlow = 'none';
-      this.authAbort = null;
-      await this.finishLogin(user);
+      const user = await acct.service.submitPassword(pwd);
+      acct.authFlow = 'none';
+      acct.authAbort = null;
+      await this.finishLogin(user, acct);
     } catch (e: any) {
       const msg = humanError(e);
       this.emit({ type: 'auth:error', message: msg, scope: 'phone-password' });
@@ -1143,43 +1340,9 @@ export class MerlinCore {
     }
   }
 
+  // Sair = desconectar SO a conta principal (outras contas continuam).
   async logout(): Promise<void> {
-    await this.webPanel?.stop().catch(() => undefined);
-    this.cancelQr();
-    if (this.authAbort) this.authAbort.abort();
-    this.authAbort = null;
-    this.authFlow = 'none';
-    if (this.tg) {
-      await this.tg.logout().catch(() => undefined);
-      await this.tg.destroy().catch(() => undefined);
-    }
-    this.tg = null;
-    this.loggedIn = false;
-    this.user = null;
-    clearSession();
-    this.settings.channel = null;
-    this.settings.indexChannel = null;
-    saveSettings(this.settings);
-    this.indexLookupDone = false;
-    this.needsRecreate.clear();
-    this.indexRecordMsgs.clear();
-    this.manifestMsgId = 0;
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    if (this.autoTimer) {
-      clearInterval(this.autoTimer);
-      this.autoTimer = null;
-    }
-    if (this.autoRetryTimer) {
-      clearTimeout(this.autoRetryTimer);
-      this.autoRetryTimer = null;
-    }
-    this.db.clearIndex();
-    this.updateRun = { phase: 'idle', done: 0, total: 0, error: '', version: '' };
-    this.resetAuthSnapshot();
-    this.emit({ type: 'state' });
+    await this.disconnectAccount('telegram');
   }
 
   // ---------- unidade virtual (Explorer) ----------
@@ -1280,42 +1443,42 @@ export class MerlinCore {
     this.startLocalWatcher();
     void this.mountVirtualDrive(old);
     this.emit({ type: 'state' });
-    if (this.loggedIn) void this.syncNow();
+    if (this.anyConnected()) void this.syncNow();
     return { ok: true, rootPath: target };
   }
 
   // ---------- sincronizacao de metadados (layout limpo v2) ----------
-  private async ensureChannel(): Promise<void> {
-    if (!this.tg) throw new Error('Telegram desconectado.');
-    if (this.settings.channel) {
+  private async ensureChannel(acct: TelegramAccount = this.account): Promise<void> {
+    if (!acct.service) throw new Error(`${this.providerLabel(acct.id)} desconectado.`);
+    if (acct.channel) {
       // renomeia o canal legado "Merlin Drive" para "Merlin Driver" (melhor esforco)
-      if (this.settings.channel.title !== CHANNEL_TITLE) {
-        const renamed = await this.tg.renameChannel(this.settings.channel, CHANNEL_TITLE);
-        if (renamed.title !== this.settings.channel.title) {
-          this.settings.channel = renamed;
+      if (acct.channel.title !== CHANNEL_TITLE) {
+        const renamed = await acct.call(() => acct.service!.renameChannel(acct.channel!, CHANNEL_TITLE));
+        if (renamed.title !== acct.channel.title) {
+          acct.channel = renamed;
           saveSettings(this.settings);
         }
       }
-      this.tg.setChannel(this.settings.channel);
+      acct.service.setChannel(acct.channel);
       return;
     }
-    const ref = await this.tg.findOrCreateChannel();
-    const renamed = await this.tg.renameChannel(ref, CHANNEL_TITLE);
-    this.settings.channel = renamed;
+    const ref = await acct.call(() => acct.service!.findOrCreateChannel());
+    const renamed = await acct.call(() => acct.service!.renameChannel(ref, CHANNEL_TITLE));
+    acct.channel = renamed;
     saveSettings(this.settings);
-    this.tg.setChannel(renamed);
+    acct.service.setChannel(renamed);
     // canal novo/redescoberto: o indice local pode estar vazio ou de outra conta; rele o historico do zero
-    this.db.setMeta('cursor', '0');
+    acct.cursor = 0;
     this.emit({ type: 'state' });
   }
 
-  private async ensureIndexChannel(create: boolean): Promise<{ id: string; accessHash: string; title: string } | null> {
-    if (!this.tg) throw new Error('Telegram desconectado.');
-    if (this.settings.indexChannel) return this.settings.indexChannel;
+  private async ensureIndexChannel(create: boolean, acct: TelegramAccount = this.account): Promise<{ id: string; accessHash: string; title: string } | null> {
+    if (!acct.service) throw new Error(`${this.providerLabel(acct.id)} desconectado.`);
+    if (acct.indexChannel) return acct.indexChannel;
     // com create=false apenas procura um canal de indice existente (nao cria vazio em contas novas)
-    const ref = await this.tg.findOrCreateIndexChannel(create);
+    const ref = await acct.call(() => acct.service!.findOrCreateIndexChannel(create));
     if (!ref) return null;
-    this.settings.indexChannel = ref;
+    acct.indexChannel = ref;
     saveSettings(this.settings);
     this.emit({ type: 'state' });
     return ref;
@@ -1464,18 +1627,18 @@ export class MerlinCore {
   }
 
   // Le as novidades do canal de indice: manifesto de atualizacao, registros multiparte e docs.
-  private async readIndexChanges(): Promise<{ records: FileMetaRecord[]; ops: Array<{ kind: 'rename' | 'delete'; id: string; path?: string }>; skipMainPartIds: Set<number>; prevCursor: number; maxId: number }> {
+  private async readIndexChanges(acct: TelegramAccount = this.account): Promise<{ records: FileMetaRecord[]; ops: Array<{ kind: 'rename' | 'delete'; id: string; path?: string }>; skipMainPartIds: Set<number>; prevCursor: number; maxId: number }> {
     const empty = { records: [] as FileMetaRecord[], ops: [] as Array<{ kind: 'rename' | 'delete'; id: string; path?: string }>, skipMainPartIds: new Set<number>(), prevCursor: 0, maxId: 0 };
-    if (!this.tg || !this.settings.indexChannel) return empty;
-    const prevCursor = Number(this.db.getMeta('idxCursor') || '0') || 0;
+    if (!acct.service || !acct.indexChannel) return empty;
+    const prevCursor = acct.idxCursor;
     let msgs: HistoryMessage[];
     try {
-      msgs = await this.tg.fetchHistory(prevCursor, this.settings.indexChannel);
+      msgs = await acct.call(() => acct.service!.fetchHistory(prevCursor, acct.indexChannel));
     } catch (e: any) {
       const m = String(e?.errorMessage || e?.message || '');
       if (/CHANNEL_INVALID|CHANNEL_PRIVATE/.test(m)) {
         this.log('Canal de índice inválido; ele será recriado quando necessário.');
-        this.settings.indexChannel = null;
+        acct.indexChannel = null;
         saveSettings(this.settings);
         return empty;
       }
@@ -1486,7 +1649,7 @@ export class MerlinCore {
     const records: FileMetaRecord[] = [];
     const ops: Array<{ kind: 'rename' | 'delete'; id: string; path?: string }> = [];
     for (const m of msgs) {
-      if (m.doc) this.indexDocsCache.set(m.id, m.doc);
+      if (m.doc) acct.indexDocsCache.set(m.id, m.doc);
       const text = (m.text || '').trim();
       if (!text || text[0] !== '{') continue;
       let obj: any;
@@ -1497,6 +1660,8 @@ export class MerlinCore {
       }
       if (!obj) continue;
       if (obj.k === 'u') {
+        // Auto-update e do app/conta principal: manifesto em conta extra e ignorado.
+        if (acct.id !== 'telegram') continue;
         const manifest = parseUpdateManifest(obj);
         if (manifest) {
           // um manifesto por sistema: publicar o Linux nao apaga o do Windows e vice-versa
@@ -1515,7 +1680,7 @@ export class MerlinCore {
         const rec = parseFileMetaRecord(obj);
         if (rec) {
           records.push(rec);
-          this.indexRecordMsgs.set(rec.id, m.id);
+          acct.indexRecordMsgs.set(rec.id, m.id);
           if (rec.ch === 'main') for (const [msgId] of rec.d) skipMainPartIds.add(msgId);
         }
       }
@@ -1523,34 +1688,34 @@ export class MerlinCore {
     return { records, ops, skipMainPartIds, prevCursor, maxId: msgs[msgs.length - 1].id };
   }
 
-  private async applyFileRecords(records: FileMetaRecord[]): Promise<void> {
-    if (!this.tg || !records.length) return;
+  private async applyFileRecords(records: FileMetaRecord[], acct: TelegramAccount = this.account): Promise<void> {
+    if (!acct.service || !records.length) return;
     for (const rec of records) {
-      const rel = normalizeRel(rec.p);
+      const rel = withAccountFolder(normalizeRel(rec.p), this.entryOf(acct.id));
       if (!rel) continue;
       const partIds = rec.d.map((x) => x[0]);
       // registro posterior a partes que ja tinham virado arquivos avulsos: remove os avulsos
       const partSet = new Set(partIds);
       for (const f of this.db.listCompleteFiles()) {
-        if (f.id === rec.id) continue;
+        if (f.provider !== acct.id || f.id === rec.id) continue;
         const ps = this.db.getParts(f.id);
         if (ps.length === 1 && ps[0].src === 'main' && partSet.has(ps[0].msgId)) this.db.removeFile(f.id);
       }
       const locs = new Map<number, HistoryPartDoc>();
-      const cache = rec.ch === 'idx' ? this.indexDocsCache : this.mainDocsCache;
+      const cache = rec.ch === 'idx' ? acct.indexDocsCache : acct.mainDocsCache;
       for (const id of partIds) {
         const loc = cache.get(id);
         if (loc) locs.set(id, loc);
       }
       const missing = partIds.filter((id) => !locs.has(id));
       if (missing.length) {
-        const target = rec.ch === 'idx' ? this.settings.indexChannel : this.settings.channel;
-        const fetched = await this.tg.getMessagesHistory(missing, target);
+        const target = rec.ch === 'idx' ? acct.indexChannel : acct.channel;
+        const fetched = await acct.call(() => acct.service!.getMessagesHistory(missing, target));
         for (const m of fetched) {
           if (!m.doc) continue;
           locs.set(m.id, m.doc);
-          if (rec.ch === 'idx') this.indexDocsCache.set(m.id, m.doc);
-          else this.mainDocsCache.set(m.id, m.doc);
+          if (rec.ch === 'idx') acct.indexDocsCache.set(m.id, m.doc);
+          else acct.mainDocsCache.set(m.id, m.doc);
         }
       }
       if (locs.size !== partIds.length) {
@@ -1570,43 +1735,43 @@ export class MerlinCore {
         idx++;
       }
       const res = this.db.upsertHead({
-        id: rec.id, path: rel, size: rec.s, sha256: rec.h || '', mtime: rec.m || Math.floor(Date.now() / 1000),
+        id: rec.id, path: rel, provider: acct.id, size: rec.s, sha256: rec.h || '', mtime: rec.m || Math.floor(Date.now() / 1000),
         parts: rec.d.length, headMsgId: 0,
       });
-      if (res.oldId) this.needsRecreate.add(rel);
+      if (res.path !== rel) this.needsRecreate.add(res.path);
     }
   }
 
   // Indexa qualquer documento ou foto presente no canal principal (inclusive enviados pelo
   // Telegram oficial): o caminho sai do nome do arquivo e do tipo (Categoria/nome).
-  private processMainHistory(msgs: HistoryMessage[], skipPartIds: Set<number>): void {
+  private processMainHistory(msgs: HistoryMessage[], skipPartIds: Set<number>, acct: TelegramAccount = this.account): void {
     for (const m of msgs) {
       if (!m.doc) continue;
-      this.mainDocsCache.set(m.id, m.doc);
+      acct.mainDocsCache.set(m.id, m.doc);
       if (skipPartIds.has(m.id)) continue;
       // ja indexado (ex.: arquivo importado pelo app e ainda nao alcancado pelo cursor)
-      if (this.db.getPartByMsgId(m.id, 'main')) continue;
+      if (this.db.getPartByMsgId(m.id, 'main', acct.id)) continue;
       const doc = m.doc;
       const fallback = fallbackDocName(m.id, doc.mime || '');
       const rawName = doc.fileName || fallback;
       const name = sanitizeFileName(rawName, fallback);
-      const rel = deriveRelPath(name, fallback);
+      const rel = withAccountFolder(deriveRelPath(name, fallback), this.entryOf(acct.id));
       const size = Math.max(1, Number(doc.size || 0));
-      const id = `tg-${m.id}-${doc.docId}`;
+      const id = acct.id === 'telegram' ? `tg-${m.id}-${doc.docId}` : prefixedFileId(acct.id, `tg-${m.id}-${doc.docId}`);
       this.db.upsertPart({
         fileId: id, idx: 0, size, sha256: '', msgId: m.id,
         docId: doc.docId, accessHash: doc.accessHash, fileRef: doc.fileRef, dcId: doc.dcId,
         kind: doc.kind || 'doc', thumb: doc.thumb || '', src: 'main',
       });
       const res = this.db.upsertHead({
-        id, path: rel, size, sha256: '', mtime: m.date || Math.floor(Date.now() / 1000), parts: 1, headMsgId: 0,
+        id, path: rel, provider: acct.id, size, sha256: '', mtime: m.date || Math.floor(Date.now() / 1000), parts: 1, headMsgId: 0,
       });
-      if (res.oldId) this.needsRecreate.add(rel);
+      if (res.path !== rel) this.needsRecreate.add(res.path);
     }
   }
 
   async syncNow(manual = false): Promise<void> {
-    if (!this.devMock && !this.loggedIn && !this.anyExternalConnected()) return;
+    if (!this.devMock && !this.anyConnected()) return;
     if (this.syncPromise) {
       this.syncQueued = true;
       if (manual) this.syncQueuedManual = true;
@@ -1655,50 +1820,65 @@ export class MerlinCore {
     if (!this.settings.rootPath) return;
     await this.ensureHelper();
     await this.syncProviders(manual);
-    if (!this.tg || !this.loggedIn) {
-      await this.reconcile();
-      return;
+    // Cada conta Telegram sincroniza o proprio canal/indice; erro numa
+    // conta nao impede as outras (registrado e segue).
+    let firstError: any = null;
+    for (const acct of Array.from(this.telegramAccounts.values())) {
+      if (!acct.service || !acct.loggedIn) continue;
+      try {
+        await this.syncTelegramAccount(acct);
+      } catch (e: any) {
+        this.log(`sync ${this.providerLabel(acct.id)}: ${humanError(e)}`);
+        if (!firstError) firstError = e;
+      }
     }
+    await this.reconcile();
+    if (firstError && !this.anyExternalConnected() && this.telegramAccounts.size <= 1) throw firstError;
+  }
+
+  private async syncTelegramAccount(acct: TelegramAccount): Promise<void> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        await this.ensureChannel();
-        if (!this.settings.indexChannel && !this.indexLookupDone) {
-          this.indexLookupDone = true;
-          await this.ensureIndexChannel(false);
+        await this.ensureChannel(acct);
+        if (!acct.indexChannel && !acct.indexLookupDone) {
+          acct.indexLookupDone = true;
+          await this.ensureIndexChannel(false, acct);
         }
         await this.ensureHelper();
-        if (this.db.getMeta('layout') !== '2') await this.migrateLegacyLayout();
-        const idx = await this.readIndexChanges();
-        const cursor = Number(this.db.getMeta('cursor') || '0') || 0;
-        const msgs = await this.tg.fetchHistory(cursor);
+        // Migracao de layout legado e so da conta principal.
+        if (acct.id === 'telegram' && this.db.getMeta('layout') !== '2') await this.migrateLegacyLayout();
+        const idx = await this.readIndexChanges(acct);
+        const cursor = acct.cursor;
+        const msgs = await acct.call(() => acct.service!.fetchHistory(cursor));
         if (msgs.length) {
-          this.processMainHistory(msgs, idx.skipMainPartIds);
+          this.processMainHistory(msgs, idx.skipMainPartIds, acct);
           const maxId = msgs[msgs.length - 1].id;
-          if (maxId > cursor) this.db.setMeta('cursor', String(maxId));
+          if (maxId > cursor) acct.cursor = maxId;
         }
-        if (idx.records.length) await this.applyFileRecords(idx.records);
+        if (idx.records.length) await this.applyFileRecords(idx.records, acct);
         for (const op of idx.ops) {
+          const file = this.db.getFileById(op.id) || this.db.getFileById(prefixedFileId(acct.id, op.id));
+          if (!file || file.provider !== acct.id) continue;
           if (op.kind === 'delete') {
-            if (this.db.getFileById(op.id)) this.db.removeFile(op.id);
+            this.db.removeFile(file.id);
           } else if (op.path) {
-            const f = this.db.getFileById(op.id);
-            if (f && f.path !== op.path && !this.db.getFileByPath(op.path)) {
-              this.db.renameFile(op.id, op.path);
-              this.needsRecreate.add(op.path);
+            const target = withAccountFolder(op.path, this.entryOf(acct.id));
+            if (file.path !== target && !this.db.getFileByPath(target, acct.id)) {
+              this.db.renameFile(file.id, target);
+              this.needsRecreate.add(target);
             }
           }
         }
-        if (idx.maxId > idx.prevCursor) this.db.setMeta('idxCursor', String(idx.maxId));
-        await this.reconcile();
+        if (idx.maxId > idx.prevCursor) acct.idxCursor = idx.maxId;
         return;
       } catch (e: any) {
         const m = String(e?.errorMessage || e?.message || '');
         if (attempt === 0 && /CHANNEL_INVALID|CHANNEL_PRIVATE/.test(m)) {
-          this.log('Canal salvo invalido; procurando/criando canal novamente e reconstruindo o indice.');
-          this.settings.channel = null;
+          this.log(`Canal salvo invalido (${acct.id}); procurando/criando canal novamente e reconstruindo o indice dela.`);
+          acct.channel = null;
           saveSettings(this.settings);
-          this.tg.setChannel(null);
-          this.db.clearIndex();
+          acct.service?.setChannel(null);
+          this.db.clearIndex(acct.id);
           continue;
         }
         throw e;
@@ -1706,21 +1886,27 @@ export class MerlinCore {
     }
   }
 
-  async rebuildIndex(): Promise<{ ok: boolean; message?: string }> {
-    if (!this.tg || !this.loggedIn) return { ok: false, message: 'Entre no Telegram primeiro.' };
-    this.db.clearIndex();
+  async rebuildIndex(accountId = 'telegram'): Promise<{ ok: boolean; message?: string }> {
+    const acct = this.telegramAccount(accountId);
+    if (!acct.service || !acct.loggedIn) return { ok: false, message: 'Entre nesta conta do Telegram primeiro.' };
+    this.db.clearIndex(acct.id);
     this.needsRecreate.clear();
-    this.indexRecordMsgs.clear();
-    this.mainDocsCache.clear();
-    this.indexDocsCache.clear();
-    this.manifestMsgId = 0;
+    acct.indexRecordMsgs.clear();
+    acct.mainDocsCache.clear();
+    acct.indexDocsCache.clear();
+    if (acct.id === 'telegram') this.manifestMsgId = 0;
     await this.syncNow();
     return { ok: !this.syncError, message: this.syncError || undefined };
   }
 
   private isEnabled(rel: string): boolean {
-    const top = topFolderOf(rel);
-    return !top || !this.settings.disabledFolders.includes(top);
+    const segs = rel.split('/');
+    let acc = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      acc = acc ? acc + '/' + segs[i] : segs[i];
+      if (this.settings.disabledFolders.includes(acc)) return false;
+    }
+    return true;
   }
 
   private async reconcile(): Promise<void> {
@@ -2099,7 +2285,7 @@ export class MerlinCore {
         if (!first || topDirs.length > 0) this.emit({ type: 'state' });
       }
       if (this.devMock) return;
-      if ((!this.loggedIn && !this.anyExternalConnected()) || !this.helperReady || this.uploading || this.syncing) return;
+      if (!this.anyConnected() || !this.helperReady || this.uploading || this.syncing) return;
 
       const allFiles = await this.collectDiskFiles(root);
       const dbLower = new Set(this.db.listCompleteFiles().map((f) => f.path.toLowerCase()));
@@ -2172,7 +2358,16 @@ export class MerlinCore {
           try {
             const stNow = await fsp.lstat(cand.abs).catch(() => null);
             if (!stNow || !stNow.isFile() || stNow.size !== cand.size) continue;
-            const mapped = mapLocalFilePath(cand.rel);
+            // Pasta-raiz da conta decide o destino: dentro dela, a categoria
+            // fica sob a pasta da conta e o arquivo nunca vai para outra conta.
+            const acctEntry = accountForRel(cand.rel, this.settings.accounts);
+            const innerRel = acctEntry ? stripAccountFolder(cand.rel, acctEntry) : cand.rel;
+            const mappedInner = mapLocalFilePath(innerRel);
+            const mapped = acctEntry && !isMainAccount(acctEntry.id)
+              ? { target: `${acctEntry.folder}/${mappedInner.target}`, category: `${acctEntry.folder}/${mappedInner.category}` }
+              : acctEntry
+                ? { target: `${acctEntry.folder}/${mappedInner.target}`, category: `${acctEntry.folder}/${mappedInner.category}` }
+                : mappedInner;
             // O envio nao depende do toggle Sincronizada/Desmarcada (ele controla so o espelho
             // neste PC). A categoria destino e deixada Desmarcada ao fim do lote (disableAfter),
             // para nao criar placeholder aqui: o arquivo fica so na nuvem do Telegram.
@@ -2395,7 +2590,7 @@ export class MerlinCore {
     }
     saveSettings(this.settings);
     this.emit({ type: 'state' });
-    if (this.loggedIn) await this.syncNow();
+    if (this.anyConnected()) await this.syncNow();
     return { ok: true };
   }
 
@@ -2468,7 +2663,7 @@ export class MerlinCore {
 
   private readyForImport(): boolean {
     if (!this.settings.rootPath || !this.helperReady) return false;
-    return (this.loggedIn && !!this.tg) || this.anyExternalConnected();
+    return this.anyConnected();
   }
 
   private emitUpload(u: UploadSnapshot): void {
@@ -2507,9 +2702,10 @@ export class MerlinCore {
     return { ok: imported > 0, imported, failed: errors.length, errors: errors.slice(0, 6), message: errors.length && !imported ? errors[0] : undefined };
   }
 
-  // Remove as mensagens de um arquivo do canal certo (principal ou indice).
+  // Remove as mensagens de um arquivo do canal da conta dona dele.
   private async deleteFileMessages(row: FileRow, parts: PartRow[]): Promise<void> {
-    if (!this.tg) return;
+    const acct = this.telegramAccount(isTelegramId(row.provider || '') ? row.provider : 'telegram');
+    if (!acct.service) return;
     const mainIds: number[] = [];
     const idxIds: number[] = [];
     for (const p of parts) {
@@ -2517,8 +2713,8 @@ export class MerlinCore {
       else mainIds.push(p.msgId);
     }
     if (row.headMsgId > 0 && !mainIds.includes(row.headMsgId)) mainIds.push(row.headMsgId);
-    if (mainIds.length) await this.tg.deleteMessages(mainIds, this.settings.channel).catch(() => undefined);
-    if (idxIds.length && this.settings.indexChannel) await this.tg.deleteMessages(idxIds, this.settings.indexChannel).catch(() => undefined);
+    if (mainIds.length) await acct.call(() => acct.service!.deleteMessages(mainIds, acct.channel)).catch(() => undefined);
+    if (idxIds.length && acct.indexChannel) await acct.call(() => acct.service!.deleteMessages(idxIds, acct.indexChannel)).catch(() => undefined);
   }
 
   private async importOneExternal(abs: string, rel: string, index: number, count: number, label: string, providerId: string): Promise<void> {
@@ -2529,17 +2725,18 @@ export class MerlinCore {
     if (st.size <= 0) throw new Error('arquivos vazios não são suportados');
     const base = { rel, label, purpose: 'import' as const, index, count };
     this.emitUpload({ ...base, phase: 'upload', done: 0, total: st.size });
-    const remote = await provider.upload(abs, rel, (done, total) => {
+    const remoteRel = stripAccountFolder(rel, this.entryOf(providerId));
+    const remote = await provider.upload(abs, remoteRel, (done, total) => {
       this.emitUpload({ ...base, phase: 'upload', done, total: total || st.size });
     });
-    const old = this.db.getFileByPath(rel);
-    this.db.upsertExternal({
+    const old = this.db.getFileByPath(rel, providerId);
+    const upExt = this.db.upsertExternal({
       provider: providerId, remoteId: remote.remoteId, path: rel,
       size: remote.size || st.size, mtime: remote.mtime || Math.floor(st.mtimeMs / 1000),
       rev: remote.rev, sha256: remote.sha256, trashed: false,
     });
     if (old && old.id !== `${providerId}:${remote.remoteId}`) {
-      this.needsRecreate.add(rel);
+      this.needsRecreate.add(upExt.path);
       if (IS_WINDOWS && this.cf.ready) await this.cf.remove(rel).catch(() => undefined);
     }
     this.emitUpload({ ...base, phase: 'done', done: st.size, total: st.size });
@@ -2548,17 +2745,28 @@ export class MerlinCore {
   // Envia um arquivo. Importacoes vao para o canal principal SEM legenda (so o nome do arquivo);
   // multiparte e instaladores de atualizacao ganham um registro no canal de indice.
   private async importOne(abs: string, rel: string, index: number, count: number, purpose: 'import' | 'update' = 'import', label = rel): Promise<void> {
+    let acct = this.account;
     if (purpose === 'import') {
       const providerId = this.providerForRel(rel);
-      if (providerId !== 'telegram') return this.importOneExternal(abs, rel, index, count, label, providerId);
+      if (isDriveId(providerId)) return this.importOneExternal(abs, rel, index, count, label, providerId);
+      acct = this.telegramAccount(providerId);
+      if (!acct.loggedIn || !acct.service) {
+        throw new Error(`${this.providerLabel(providerId)} desconectado. Conecte esta conta para enviar arquivos da pasta dela — o arquivo não foi enviado para outra conta.`);
+      }
+      // Colisao na mesma conta: sufixo visivel, nunca sobrescrever em silencio.
+      if (this.db.getFileByPath(rel, acct.id)) {
+        rel = this.uniquePath(rel, '', acct.id);
+        label = rel;
+      }
     }
-    if (!this.tg) throw new Error('Telegram desconectado.');
+    if (!acct.service) throw new Error('Telegram desconectado.');
     const st = await fsp.stat(abs);
     if (!st.isFile()) throw new Error('não é um arquivo');
     const size = st.size;
     if (size <= 0) throw new Error('arquivos vazios não são suportados');
     const mtime = Math.floor(st.mtimeMs / 1000);
-    const id = randomBytes(8).toString('hex');
+    const rawId = randomBytes(8).toString('hex');
+    const id = purpose === 'update' || acct.id === 'telegram' ? rawId : prefixedFileId(acct.id, rawId);
     const nParts = Math.ceil(size / partMax());
     const fileName = basename(rel);
     const internal = isInternalPath(rel);
@@ -2570,8 +2778,8 @@ export class MerlinCore {
       this.emitUpload({ ...base, phase: 'hash', done, total: size });
     });
 
-    let targetRef = dest === 'idx' ? await this.ensureIndexChannel(true) : null;
-    const old = this.db.getFileByPath(rel);
+    let targetRef = dest === 'idx' ? await this.ensureIndexChannel(true, acct) : null;
+    const old = purpose === 'update' ? this.db.getFileByPath(rel, acct.id) : null;
     const oldParts = old ? this.db.getParts(old.id) : [];
     const postedMain: number[] = [];
     const postedIdx: number[] = [];
@@ -2582,9 +2790,9 @@ export class MerlinCore {
         const partSize = Math.min(partMax(), size - partOffset);
         const partName = nParts > 1 ? `${fileName}.part${String(i + 1).padStart(3, '0')}` : fileName;
         this.emitUpload({ ...base, phase: 'upload', done: 0, total: partSize });
-        const sent = await this.tg.postDocument(abs, partName, partOffset, partSize, '', (sentBytes) => {
+        const sent = await acct.call(() => acct.service!.postDocument(abs, partName, partOffset, partSize, '', (sentBytes) => {
           this.emitUpload({ ...base, phase: 'upload', done: sentBytes, total: partSize });
-        }, targetRef);
+        }, targetRef));
         if (dest === 'idx') postedIdx.push(sent.msgId);
         else postedMain.push(sent.msgId);
         sentParts.push({ msgId: sent.msgId, size: partSize, docId: sent.docId, accessHash: sent.accessHash, fileRef: sent.fileRef, dcId: sent.dcId });
@@ -2592,7 +2800,7 @@ export class MerlinCore {
 
       // multiparte (em qualquer canal) ou instalador no indice precisam de registro no canal de indice
       if (nParts > 1 || dest === 'idx') {
-        const idxRef = targetRef || await this.ensureIndexChannel(true);
+        const idxRef = targetRef || await this.ensureIndexChannel(true, acct);
         if (!idxRef) throw new Error('Não foi possível preparar o canal de índice.');
         const record = makeFileMetaRecord({
           id, path: rel, size, sha256: sha, mtime, channel: dest === 'idx' ? 'idx' : 'main',
@@ -2600,9 +2808,9 @@ export class MerlinCore {
         });
         const text = JSON.stringify(record);
         if (text.length > 4096) throw new Error('Arquivo grande demais para o registro de metadados do Telegram.');
-        const recMsgId = await this.tg.sendText(text, idxRef);
+        const recMsgId = await acct.call(() => acct.service!.sendText(text, idxRef));
         postedIdx.push(recMsgId);
-        this.indexRecordMsgs.set(id, recMsgId);
+        acct.indexRecordMsgs.set(id, recMsgId);
         targetRef = idxRef;
       }
 
@@ -2614,7 +2822,7 @@ export class MerlinCore {
           kind: 'doc', thumb: '', src: dest,
         });
       }
-      this.db.upsertHead({ id, path: rel, size, sha256: sha, mtime, parts: nParts, headMsgId: 0 });
+      this.db.upsertHead({ id, path: rel, provider: acct.id, size, sha256: sha, mtime, parts: nParts, headMsgId: 0 });
 
       if (old && old.id !== id) {
         await this.deleteFileMessages(old, oldParts);
@@ -2636,10 +2844,10 @@ export class MerlinCore {
       this.emitUpload({ ...base, phase: 'done', done: size, total: size });
     } catch (e) {
       // limpa mensagens parciais deste arquivo
-      if (postedMain.length) await this.tg.deleteMessages(postedMain, this.settings.channel).catch(() => undefined);
+      if (postedMain.length) await acct.service!.deleteMessages(postedMain, acct.channel).catch(() => undefined);
       if (postedIdx.length) {
-        const idxRef = targetRef || this.settings.indexChannel;
-        if (idxRef) await this.tg.deleteMessages(postedIdx, idxRef).catch(() => undefined);
+        const idxRef = targetRef || acct.indexChannel;
+        if (idxRef) await acct.service!.deleteMessages(postedIdx, idxRef).catch(() => undefined);
       }
       this.db.removeFile(id);
       throw e;
@@ -3056,7 +3264,7 @@ export class MerlinCore {
     const p = resolve(String(abs || ''));
     const parsed = parseInstallerName(p);
     if (!parsed) {
-      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.3.4.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.3.4.AppImage).' };
+      return { ok: false, message: 'Escolha um instalador com o nome padrão: MerlinDriver-Setup-<versão>.exe/.msi (Windows, ex.: MerlinDriver-Setup-1.4.0.exe) ou MerlinDriver-<versão>.AppImage/.deb (Linux, ex.: MerlinDriver-1.4.0.AppImage).' };
     }
     try {
       const st = await fsp.stat(p);
@@ -3191,8 +3399,9 @@ export class MerlinCore {
   // de indice, aplicadas na sincronizacao e na reconstrucao do indice (inclusive em
   // outro computador da mesma conta). Excluir de vez apaga as mensagens das partes e
   // deixa uma lapide k:"d" para o arquivo nao ressuscitar numa reconstrucao.
-  private uniquePath(desired: string, selfId: string): string {
-    if (!this.db.getFileByPath(desired) || this.db.getFileByPath(desired)?.id === selfId) return desired;
+  private uniquePath(desired: string, selfId: string, provider?: string): string {
+    const cur = this.db.getFileByPath(desired, provider);
+    if (!cur || cur.id === selfId) return desired;
     const slash = desired.lastIndexOf('/');
     const dir = slash >= 0 ? desired.slice(0, slash + 1) : '';
     const name = slash >= 0 ? desired.slice(slash + 1) : desired;
@@ -3201,33 +3410,35 @@ export class MerlinCore {
     const ext = dot > 0 ? name.slice(dot) : '';
     for (let i = 2; i < 1000; i++) {
       const cand = `${dir}${base} (${i})${ext}`;
-      const existing = this.db.getFileByPath(cand);
+      const existing = this.db.getFileByPath(cand, provider);
       if (!existing || existing.id === selfId) return cand;
     }
     return desired;
   }
 
-  private async postIndexOp(record: Record<string, unknown>): Promise<void> {
+  private async postIndexOp(record: Record<string, unknown>, acct: TelegramAccount = this.account): Promise<void> {
     if (this.devMock) return;
-    if (!this.tg || !this.loggedIn) throw new Error('Entre no Telegram primeiro.');
-    const idxRef = await this.ensureIndexChannel(true);
+    if (!acct.service || !acct.loggedIn) throw new Error(`Entre na conta ${this.providerLabel(acct.id)} primeiro.`);
+    const idxRef = await this.ensureIndexChannel(true, acct);
     if (!idxRef) throw new Error('Canal de índice indisponível.');
-    await this.tg.sendText(JSON.stringify(record), idxRef);
+    await acct.call(() => acct.service!.sendText(JSON.stringify(record), idxRef));
   }
 
   private async moveFileLogical(file: FileRow, newPath: string): Promise<void> {
-    if (file.provider && file.provider !== 'telegram') {
+    if (file.provider && isDriveId(file.provider)) {
       const provider = this.providers.get(file.provider);
       if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado.`);
       const toTrash = topFolderOf(newPath) === TRASH_FOLDER;
       const fromTrash = topFolderOf(file.path) === TRASH_FOLDER;
+      const remoteNew = stripAccountFolder(newPath, this.entryOf(file.provider));
       if (toTrash && !fromTrash) await provider.trash(file.remoteId);
-      else if (fromTrash && !toTrash) await provider.restore(file.remoteId, newPath);
-      else await provider.rename(file.remoteId, newPath.split('/').pop() || newPath, newPath);
+      else if (fromTrash && !toTrash) await provider.restore(file.remoteId, remoteNew);
+      else await provider.rename(file.remoteId, newPath.split('/').pop() || newPath, remoteNew);
       this.db.renameFile(file.id, newPath);
       this.db.setTrashed(file.id, toTrash);
     } else {
-      await this.postIndexOp({ v: 2, k: 'r', id: file.id, p: newPath, at: Math.floor(Date.now() / 1000) });
+      const acct = this.telegramAccount(isTelegramId(file.provider || '') ? file.provider : 'telegram');
+      await this.postIndexOp({ v: 2, k: 'r', id: file.id, p: newPath, at: Math.floor(Date.now() / 1000) }, acct);
       this.db.renameFile(file.id, newPath);
     }
     const oldPath = file.path;
@@ -3268,7 +3479,7 @@ export class MerlinCore {
     const dir = slash >= 0 ? rel.slice(0, slash) : '';
     const newPath = dir ? `${dir}/${newName}` : newName;
     if (newPath === rel) return { ok: true, path: rel };
-    const clash = this.db.getFileByPath(newPath);
+    const clash = this.db.getFileByPath(newPath, file.provider);
     if (clash && clash.id !== file.id) return { ok: false, message: `Já existe um arquivo chamado “${newName}” nesta pasta.` };
     try {
       await this.moveFileLogical(file, newPath);
@@ -3285,7 +3496,7 @@ export class MerlinCore {
     if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ir para a lixeira.' };
     if (topFolderOf(rel) === TRASH_FOLDER) return { ok: true, path: rel };
     const name = rel.split('/').pop() || rel;
-    const newPath = this.uniquePath(`${TRASH_FOLDER}/${name}`, file.id);
+    const newPath = this.uniquePath(`${TRASH_FOLDER}/${name}`, file.id, file.provider);
     try {
       await this.moveFileLogical(file, newPath);
       return { ok: true, path: newPath };
@@ -3300,7 +3511,8 @@ export class MerlinCore {
     if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
     if (topFolderOf(rel) !== TRASH_FOLDER) return { ok: false, message: 'Este arquivo não está na lixeira.' };
     const name = rel.split('/').pop() || rel;
-    const newPath = this.uniquePath(categoryPathForFile(name), file.id);
+    const restored = withAccountFolder(categoryPathForFile(name), this.entryOf(file.provider));
+    const newPath = this.uniquePath(restored, file.id, file.provider);
     try {
       await this.moveFileLogical(file, newPath);
       return { ok: true, path: newPath };
@@ -3315,24 +3527,25 @@ export class MerlinCore {
     if (!file) return { ok: false, message: 'Arquivo não encontrado no índice.' };
     if (isInternalPath(rel)) return { ok: false, message: 'Arquivo interno não pode ser excluído por aqui.' };
     try {
-      if (file.provider && file.provider !== 'telegram') {
+      const acct = this.telegramAccount(isTelegramId(file.provider || '') ? file.provider : 'telegram');
+      if (file.provider && isDriveId(file.provider)) {
         const provider = this.providers.get(file.provider);
         if (!provider || !provider.isConnected()) throw new Error(`${this.providerLabel(file.provider)} desconectado.`);
         await provider.deletePermanent(file.remoteId);
       } else {
         // lapide primeiro: se algo falhar no meio, a reconstrucao nao ressuscita o arquivo
-        await this.postIndexOp({ v: 2, k: 'd', id: file.id, at: Math.floor(Date.now() / 1000) });
+        await this.postIndexOp({ v: 2, k: 'd', id: file.id, at: Math.floor(Date.now() / 1000) }, acct);
       }
-      if (!this.devMock && this.tg) {
+      if (!this.devMock && acct.service && isTelegramId(file.provider || 'telegram')) {
         const parts = this.db.getParts(file.id);
         const mainIds = parts.filter((p) => p.src === 'main').map((p) => p.msgId);
         const idxIds = parts.filter((p) => p.src === 'idx').map((p) => p.msgId);
-        if (mainIds.length) await this.tg.deleteMessages(mainIds, this.settings.channel);
-        if (idxIds.length && this.settings.indexChannel) await this.tg.deleteMessages(idxIds, this.settings.indexChannel);
-        const recordMsg = this.indexRecordMsgs.get(file.id);
-        if (recordMsg && this.settings.indexChannel) {
-          await this.tg.deleteMessages([recordMsg], this.settings.indexChannel).catch(() => undefined);
-          this.indexRecordMsgs.delete(file.id);
+        if (mainIds.length) await acct.call(() => acct.service!.deleteMessages(mainIds, acct.channel));
+        if (idxIds.length && acct.indexChannel) await acct.call(() => acct.service!.deleteMessages(idxIds, acct.indexChannel));
+        const recordMsg = acct.indexRecordMsgs.get(file.id);
+        if (recordMsg && acct.indexChannel) {
+          await acct.service.deleteMessages([recordMsg], acct.indexChannel).catch(() => undefined);
+          acct.indexRecordMsgs.delete(file.id);
         }
       }
       this.db.removeFile(file.id);
@@ -3372,6 +3585,7 @@ export class MerlinCore {
         size: f.size,
         mtime: f.mtime,
         trashed: topFolderOf(f.path) === TRASH_FOLDER,
+        account: this.providerLabel(f.provider || 'telegram'),
       }));
   }
 
@@ -3416,7 +3630,7 @@ export class MerlinCore {
     if (opts.regenerateToken) this.settings.webToken = randomBytes(24).toString('base64url');
     saveSettings(this.settings);
     if (this.settings.webEnabled) {
-      if (!this.loggedIn && !this.devMock && !this.anyExternalConnected()) {
+        if (!this.anyConnected() && !this.devMock) {
         return { ok: false, message: 'Entre no Telegram ou conecte um provedor para ligar o painel web.', web: this.webStatus() };
       }
       await this.startWebPanelIfEnabled();
@@ -3563,7 +3777,7 @@ export class MerlinCore {
       user: this.user,
       rootPath: this.settings.rootPath,
       defaultRootSuggestion: join(home, 'Merlin Driver'),
-      channel: this.settings.channel ? { id: this.settings.channel.id, title: this.settings.channel.title } : null,
+      channel: this.account.channel ? { id: this.account.channel.id, title: this.account.channel.title } : null,
       helperReady: this.helperReady,
       helperError: this.helperError,
       syncing: this.syncing,
@@ -3572,39 +3786,43 @@ export class MerlinCore {
       files,
       folders,
       stats,
-      auth: { ...this.auth },
+      auth: { ...(this.telegramAccounts.get(this.authTargetId)?.auth || this.auth) },
+      authAccountId: this.authTargetId,
+      freya: { ligada: this.settings.freyaNuvem.ligada, avisoAceito: this.settings.freyaNuvem.avisoAceito, aviso: AVISO_PRIVACIDADE_FREYA_MERLIN },
       uploading: this.uploading,
       upload: this.upload ? { ...this.upload } : null,
       update: this.buildUpdateView(),
       drive: this.driveInfo ? { ...this.driveInfo } : null,
       web: this.webStatus(),
-      providers: PROVIDER_CATALOG.map((c) => {
-        if (c.id === 'telegram') {
-          return {
-            id: 'telegram', label: 'Telegram', configured: !!this.api, connected: this.loggedIn,
-            accountLabel: this.user ? (this.user.username ? '@' + this.user.username : this.user.firstName) : '',
-            usedBytes: null, totalBytes: null, error: '', isDefault: this.settings.defaultProvider === 'telegram',
-          };
-        }
-        // Defensivo: qualquer erro ao montar a visao de um provedor vira aviso
-        // no cartao dele; getState nunca pode falhar por causa de provedor.
+      // Todas as contas (Telegram e Drive, principal + extras) na lista unica.
+      providers: this.settings.accounts.map((entry) => {
+        const base = entry.kind === 'telegram' ? 'Telegram' : 'Google Drive';
         try {
-          const p = this.providers.get(c.id);
-          const q = this.providerQuota.get(c.id);
+          if (entry.kind === 'telegram') {
+            const acct = this.telegramAccounts.get(entry.id);
+            return {
+              id: entry.id, label: base, kind: entry.kind, folder: entry.folder, isMain: isMainAccount(entry.id),
+              configured: !!this.api, connected: !!acct?.loggedIn,
+              accountLabel: entry.label || (acct?.user ? (acct.user.username ? '@' + acct.user.username : acct.user.firstName) : ''),
+              usedBytes: null, totalBytes: null, error: '', isDefault: this.settings.defaultProvider === entry.id,
+            };
+          }
+          const prov = this.providers.get(entry.id);
+          const q = this.providerQuota.get(entry.id);
           return {
-            id: c.id, label: c.label, configured: this.providerConfigured(c.id),
-            connected: !!p?.isConnected(), accountLabel: p?.accountLabel() || '',
+            id: entry.id, label: base, kind: entry.kind, folder: entry.folder, isMain: isMainAccount(entry.id),
+            configured: this.providerConfigured(entry.id),
+            connected: !!prov?.isConnected(), accountLabel: entry.label || prov?.accountLabel() || '',
             usedBytes: q ? q.used : null, totalBytes: q ? q.total : null,
-            error: this.providerErrors.get(c.id) || '',
-            isDefault: this.settings.defaultProvider === c.id,
+            error: this.providerErrors.get(entry.id) || '',
+            isDefault: this.settings.defaultProvider === entry.id,
           };
         } catch (e: any) {
           return {
-            id: c.id, label: c.label, configured: false,
-            connected: false, accountLabel: '',
+            id: entry.id, label: base, kind: entry.kind, folder: entry.folder, isMain: isMainAccount(entry.id),
+            configured: false, connected: false, accountLabel: entry.label || '',
             usedBytes: null, totalBytes: null,
-            error: `Provedor indisponível: ${String(e?.message || e)}`,
-            isDefault: false,
+            error: `Conta indisponível: ${String(e?.message || e)}`, isDefault: false,
           };
         }
       }),
@@ -3613,10 +3831,59 @@ export class MerlinCore {
     };
   }
 
+  // ---------- Freya na nuvem (desligada por padrao, so sob clique) ----------
+  private freya(): FreyaNuvemMerlin {
+    if (!this.freyaClient) {
+      this.freyaClient = criarFreyaNuvemMerlin({
+        carregarEstado: () => (this.settings.freyaNuvem.instalacao ? { ...this.settings.freyaNuvem } : null),
+        salvarEstado: (estado) => { this.settings.freyaNuvem = { ...estado }; saveSettings(this.settings); },
+      });
+    }
+    return this.freyaClient;
+  }
+  setFreyaNuvem(ligada: boolean): { ok: boolean; message?: string } {
+    // Ligar so acontece pelo botao que mostra o aviso inteiro na tela.
+    if (ligada) this.freya().aceitarAvisoELigar();
+    else this.freya().desligar();
+    this.emit({ type: 'state' });
+    return { ok: true };
+  }
+  private arquivosParaFreya(): Array<{ nome: string; categoria: string; data: string }> {
+    // So nome final/categoria/data; o modulo ainda filtra telefone/e-mail.
+    return this.db.listCompleteFiles()
+      .filter((f) => !isInternalPath(f.path) && topFolderOf(f.path) !== TRASH_FOLDER)
+      .map((f) => ({
+        nome: f.path,
+        categoria: categoryForFile(f.path),
+        data: new Date((f.mtime || 0) * 1000).toISOString().slice(0, 10),
+      }));
+  }
+  async freyaBuscaArquivos(pedido: string): Promise<{ ok: boolean; resposta?: string; message?: string }> {
+    try {
+      return { ok: true, resposta: await this.freya().buscaArquivos(pedido, this.arquivosParaFreya()) };
+    } catch (e: any) {
+      return { ok: false, message: String(e?.message || e) };
+    }
+  }
+  async freyaSugerirOrganizacao(): Promise<{ ok: boolean; resposta?: string; message?: string }> {
+    try {
+      return { ok: true, resposta: await this.freya().sugerirOrganizacao(this.arquivosParaFreya()) };
+    } catch (e: any) {
+      return { ok: false, message: String(e?.message || e) };
+    }
+  }
+  async freyaExplicarErro(texto: string): Promise<{ ok: boolean; resposta?: string; message?: string }> {
+    try {
+      return { ok: true, resposta: await this.freya().explicarErroSync(texto || this.syncError) };
+    } catch (e: any) {
+      return { ok: false, message: String(e?.message || e) };
+    }
+  }
+
   async shutdown(): Promise<void> {
     this.stopping = true;
     await this.webPanel?.stop().catch(() => undefined);
-    this.cancelQr();
+    for (const acct of this.telegramAccounts.values()) this.cancelQr(acct.id);
     if (this.stateTimer) clearTimeout(this.stateTimer);
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -3632,10 +3899,8 @@ export class MerlinCore {
     } catch {
       // ignora
     }
-    try {
-      await this.tg?.destroy();
-    } catch {
-      // ignora
+    for (const acct of this.telegramAccounts.values()) {
+      try { await acct.service?.destroy(); } catch { /* ignora */ }
     }
     try {
       this.db.close();

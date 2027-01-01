@@ -47,13 +47,14 @@ export type ProviderFactory = (
   tokenStore: TokenStore,
   openExternal: OpenExternal,
   fetchFn?: FetchFn,
+  id?: string,
 ) => StorageProvider;
 
 const factories = new Map<string, ProviderFactory>([
   [
     'google-drive',
-    (config, tokenStore, openExternal, fetchFn) =>
-      new GoogleDriveProvider(config, tokenStore, openExternal, fetchFn),
+    (config, tokenStore, openExternal, fetchFn, id) =>
+      new GoogleDriveProvider(config, tokenStore, openExternal, fetchFn, id || 'google-drive'),
   ],
 ]);
 
@@ -83,13 +84,15 @@ export function createProvider(
   openExternal: OpenExternal = defaultOpenExternal,
   fetchFn?: FetchFn,
 ): StorageProvider {
-  const factory = factories.get(id);
+  // Contas extras do Drive: google-drive-2, google-drive-3... usam a mesma
+  // fabrica, com token proprio (chave = id no TokenStore).
+  const factory = factories.get(id) || (/^google-drive-\d+$/.test(id) ? factories.get('google-drive') : undefined);
   if (!factory) {
     throw new Error(
       `Provedor desconhecido: "${id}". Registrados: ${[...factories.keys()].join(', ')}.`,
     );
   }
-  return factory(config, tokenStore, openExternal, fetchFn);
+  return factory(config, tokenStore, openExternal, fetchFn, id);
 }
 
 /**

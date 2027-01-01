@@ -352,12 +352,12 @@ function registerIpc(): void {
   h('state:get', () => core.getState());
 
   // auth
-  h('auth:qr:start', () => core.startQr().catch((e: any) => ({ ok: false, message: String(e?.message || e) })));
-  h('auth:qr:cancel', () => core.cancelQr());
-  h('auth:send-code', (phone: string) => core.sendLoginCode(phone));
-  h('auth:submit-code', (code: string) => core.submitLoginCode(code));
-  h('auth:submit-password', (password: string) => core.submitPassword(password));
-  h('auth:phone:reset', () => core.resetPhoneLogin());
+  h('auth:qr:start', (accountId?: string) => core.startQr(accountId || 'telegram').catch((e: any) => ({ ok: false, message: String(e?.message || e) })));
+  h('auth:qr:cancel', (accountId?: string) => core.cancelQr(accountId || 'telegram'));
+  h('auth:send-code', (phone: string, accountId?: string) => core.sendLoginCode(phone, accountId || 'telegram'));
+  h('auth:submit-code', (code: string, accountId?: string) => core.submitLoginCode(code, accountId || 'telegram'));
+  h('auth:submit-password', (password: string, accountId?: string) => core.submitPassword(password, accountId || 'telegram'));
+  h('auth:phone:reset', (accountId?: string) => core.resetPhoneLogin(accountId || 'telegram'));
   h('auth:logout', () => core.logout());
 
   // pasta / unidade virtual / sync
@@ -366,7 +366,7 @@ function registerIpc(): void {
   h('drive:mount', () => core.mountVirtualDrive());
   h('drive:open', () => core.openVirtualDrive());
   h('sync:now', () => core.syncNow(true).then(() => ({ ok: true })));
-  h('index:rebuild', () => core.rebuildIndex());
+  h('index:rebuild', (accountId?: string) => core.rebuildIndex(accountId || 'telegram'));
 
   // arquivos
   h('file:open', (rel: string) => core.openPath(rel));
@@ -383,6 +383,13 @@ function registerIpc(): void {
   h('provider:disconnect', (id: string) => core.disconnectProvider(id));
   h('provider:set-default', (id: string) => core.setDefaultProvider(id));
   h('provider:set-category', (category: string, id: string) => core.setCategoryProvider(category, id));
+  h('account:add-telegram', () => core.addTelegramAccount());
+  h('account:add-drive', () => core.addDriveAccount());
+  h('account:disconnect', (id: string) => core.disconnectAccount(id));
+  h('freya:set', (ligada: boolean) => core.setFreyaNuvem(!!ligada));
+  h('freya:busca', (pedido: string) => core.freyaBuscaArquivos(pedido));
+  h('freya:organizacao', () => core.freyaSugerirOrganizacao());
+  h('freya:erro', (texto: string) => core.freyaExplicarErro(texto));
   h('import:files', () => core.pickImportFiles());
   h('import:folder', () => core.pickImportFolder());
 

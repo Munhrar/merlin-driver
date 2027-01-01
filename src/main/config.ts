@@ -1,5 +1,6 @@
 import { app, safeStorage } from 'electron';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import type { AccountEntry } from './accounts';
 import { dirname, join, resolve } from 'node:path';
 import { IS_LINUX, IS_WINDOWS } from './platform';
 
@@ -36,6 +37,11 @@ export interface Settings {
   // provedor padrao para importacoes/envio automatico e excecoes por categoria
   defaultProvider: string;
   categoryProviders: Record<string, string>;
+  // contas simultaneas (multi-contas): principal telegram/google-drive no
+  // layout legado + contas extras telegram-2/google-drive-2 com pasta propria
+  accounts: AccountEntry[];
+  // Freya na nuvem (desligada por padrao; so liga com aviso aceito)
+  freyaNuvem: { ligada: boolean; avisoAceito: boolean; instalacao: string };
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -52,6 +58,8 @@ const DEFAULT_SETTINGS: Settings = {
   autoUpdate: true,
   defaultProvider: 'telegram',
   categoryProviders: {},
+  accounts: [],
+  freyaNuvem: { ligada: false, avisoAceito: false, instalacao: '' },
 };
 
 export function userDataDir(): string {
@@ -68,9 +76,40 @@ function sessionFile(): string {
   return join(userDataDir(), 'session.bin');
 }
 
+// Sessao por conta: principal mantem session.bin (sem novo login); contas
+// extras usam provider-<id>.bin, mesmo cofre/formato.
+export function accountSessionFile(id: string): string {
+  if (id === 'telegram') return sessionFile();
+  const safe = id.replace(/[^a-z0-9-]/gi, '-');
+  return join(userDataDir(), `provider-${safe}.bin`);
+}
+
+function parseAccounts(raw: unknown): AccountEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AccountEntry[] = [];
+  for (const a of raw) {
+    if (!a || typeof a.id !== 'string' || (a.kind !== 'telegram' && a.kind !== 'google-drive')) continue;
+    const chan = (c: any) => (c && typeof c.id === 'string' ? { id: c.id, accessHash: String(c.accessHash || ''), title: String(c.title || '') } : null);
+    out.push({
+      id: a.id, kind: a.kind,
+      label: typeof a.label === 'string' ? a.label : '',
+      folder: typeof a.folder === 'string' ? a.folder : '',
+      channel: chan(a.channel), indexChannel: chan(a.indexChannel),
+    });
+  }
+  return out;
+}
+
 export function loadSettings(): Settings {
   try {
-    const raw = JSON.parse(readFileSync(settingsFile(), 'utf8'));
+    const rawText = readFileSync(settingsFile(), 'utf8');
+    const raw = JSON.parse(rawText);
+    // Migracao multi-contas (v1.3.4 -> v1.4.0): backup ANTES de qualquer
+    // gravacao no formato novo; idempotente (backup so e criado uma vez).
+    if (!Array.isArray(raw.accounts)) {
+      const bak = settingsFile() + '.bak-1.3.4';
+      if (!existsSync(bak)) { try { copyFileSync(settingsFile(), bak); } catch { /* melhor esforco */ } }
+    }
     return {
       rootPath: typeof raw.rootPath === 'string' ? raw.rootPath : null,
       channel: raw.channel && typeof raw.channel.id === 'string' ? raw.channel : null,
@@ -88,9 +127,15 @@ export function loadSettings(): Settings {
         raw.categoryProviders && typeof raw.categoryProviders === 'object'
           ? Object.fromEntries(Object.entries(raw.categoryProviders).filter(([, v]) => typeof v === 'string'))
           : {},
+      accounts: parseAccounts(raw.accounts),
+      freyaNuvem: {
+        ligada: raw.freyaNuvem?.ligada === true,
+        avisoAceito: raw.freyaNuvem?.avisoAceito === true,
+        instalacao: typeof raw.freyaNuvem?.instalacao === 'string' ? raw.freyaNuvem.instalacao : '',
+      },
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, disabledFolders: [], pinned: [], categoryProviders: {} };
+    return { ...DEFAULT_SETTINGS, disabledFolders: [], pinned: [], categoryProviders: {}, accounts: [], freyaNuvem: { ligada: false, avisoAceito: false, instalacao: '' } };
   }
 }
 
@@ -143,10 +188,10 @@ export function sessionStorageSecure(): boolean {
   }
 }
 
-export function loadSession(): string {
+export function loadSession(file: string = sessionFile()): string {
   try {
-    if (!existsSync(sessionFile())) return '';
-    const raw = readFileSync(sessionFile(), 'utf8').trim();
+    if (!existsSync(file)) return '';
+    const raw = readFileSync(file, 'utf8').trim();
     if (!raw) return '';
     if (raw.startsWith('plain:')) {
       return Buffer.from(raw.slice('plain:'.length), 'base64').toString('utf8');
@@ -158,11 +203,11 @@ export function loadSession(): string {
   }
 }
 
-export function saveSession(session: string): void {
+export function saveSession(session: string, file: string = sessionFile()): void {
   if (sessionStorageSecure()) {
     const enc = safeStorage.encryptString(session);
-    writeFileSync(sessionFile(), enc.toString('base64'), { encoding: 'utf8', mode: 0o600 });
-    if (IS_LINUX) try { chmodSync(sessionFile(), 0o600); } catch { /* melhor esforco */ }
+    writeFileSync(file, enc.toString('base64'), { encoding: 'utf8', mode: 0o600 });
+    if (IS_LINUX) try { chmodSync(file, 0o600); } catch { /* melhor esforco */ }
     return;
   }
   if (IS_WINDOWS) {
@@ -170,13 +215,13 @@ export function saveSession(session: string): void {
   }
   // Linux sem chaveiro: fallback 0600 (ver comentario acima). Nunca perder o login
   // em silencio e melhor do que obrigar QR a cada abertura; a UI avisa a diferenca.
-  writeFileSync(sessionFile(), 'plain:' + Buffer.from(session, 'utf8').toString('base64'), { encoding: 'utf8', mode: 0o600 });
-  try { chmodSync(sessionFile(), 0o600); } catch { /* melhor esforco */ }
+  writeFileSync(file, 'plain:' + Buffer.from(session, 'utf8').toString('base64'), { encoding: 'utf8', mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch { /* melhor esforco */ }
 }
 
-export function clearSession(): void {
+export function clearSession(file: string = sessionFile()): void {
   try {
-    writeFileSync(sessionFile(), '', 'utf8');
+    writeFileSync(file, '', 'utf8');
   } catch {
     // ignora
   }

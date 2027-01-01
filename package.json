@@ -1,7 +1,7 @@
 {
   "name": "merlin-driver",
   "productName": "Merlin Driver",
-  "version": "1.3.4",
+  "version": "1.4.0",
   "description": "Seus arquivos como um disco: Telegram e Google Drive com placeholders nativos no Windows (CfAPI), pasta sincronizada no Linux e organização automática por tipo.",
   "author": "Merlin Driver",
   "license": "UNLICENSED",
@@ -27,7 +27,8 @@
     "dist:linux:appimage": "node scripts/clean-release.mjs && npm run build:renderer && node scripts/prepare-resources.mjs --linux && electron-builder --linux AppImage --x64",
     "test:linux": "node scripts/test-linux.mjs",
     "test:providers": "node scripts/test-providers.mjs",
-    "test:regressions": "node scripts/test-regressions.mjs"
+    "test:regressions": "node scripts/test-regressions.mjs",
+    "test:multi": "node scripts/test-multi-contas.mjs"
   },
   "dependencies": {
     "qrcode": "^1.5.4",

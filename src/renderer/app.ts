@@ -30,7 +30,8 @@ interface FileView {
 }
 
 interface ProviderView {
-  id: string; label: string; configured: boolean; connected: boolean;
+  id: string; label: string; kind: string; folder: string; isMain: boolean;
+  configured: boolean; connected: boolean;
   accountLabel: string; usedBytes: number | null; totalBytes: number | null;
   error: string; isDefault: boolean;
 }
@@ -113,6 +114,8 @@ interface UiState {
   drive: VirtualDriveInfo | null;
   web: { enabled: boolean; running: boolean; port: number; lan: boolean; url: string; error: string; token: string };
   providers: ProviderView[];
+  authAccountId: string;
+  freya: { ligada: boolean; avisoAceito: boolean; aviso: string };
   defaultProvider: string;
   categoryProviders: Record<string, string>;
 }
@@ -134,6 +137,10 @@ let authBusy = false;
 let phoneSent = false;
 let codeSent = false;
 let qrStarted = false;
+let authTargetId = 'telegram';
+let addingAccount = false;
+let freyaResult = '';
+let freyaBusy = false;
 let lastMainJson = '';
 let lastLoginKey = '';
 let collapsed = new Set<string>();
@@ -520,13 +527,15 @@ function renderLogin(force = false): void {
     }
   }
 
-  const ext = (S.providers || []).filter((p) => p.id !== 'telegram');
+  const addingExtra = authTargetId !== 'telegram';
+  const backBtn = addingExtra ? `<div class="auth-card" style="margin-top:14px"><h2 class="auth-title">Adicionar outra conta do Telegram</h2><p class="auth-desc">Esta conta entra <b>junto</b> com as outras, sem sair de nenhuma. Os arquivos dela ficam na pasta “Arquivos do &lt;telefone&gt;” e nunca vão para outra conta.</p><button class="btn btn-ghost btn-block" data-action="account-back">Voltar sem adicionar</button></div>` : '';
+  const ext = (S.providers || []).filter((p) => p.kind === 'google-drive' && p.isMain);
   const extPanel = ext.length ? `<div class="auth-card" style="margin-top:14px">
       <h2 class="auth-title">Ou use outra nuvem</h2>
       <p class="auth-desc">Conecte o Google Drive e use o Merlin Driver sem o Telegram — ou junto com ele, na mesma lista de arquivos.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${ext.map((p) => `<button class="btn btn-ghost" data-action="provider-connect" data-provider="${esc(p.id)}" ${p.configured ? '' : 'disabled title="Credenciais do app não configuradas neste instalador"'}>${ic('cloud', 14)} Conectar ${esc(p.label)}</button>`).join('')}</div>
     </div>` : '';
-  view.innerHTML = `<div class="login-card">${brand}<div class="login-panel">${panel}${extPanel}</div></div>`;
+  view.innerHTML = `<div class="login-card">${brand}<div class="login-panel">${panel}${backBtn}${addingExtra ? '' : extPanel}</div></div>`;
   wireLogin();
 }
 
@@ -544,7 +553,7 @@ function wireLogin(): void {
       if (tab === 'qr') {
         void startQr();
       } else {
-        invoke('auth:qr:cancel').catch(() => undefined);
+        invoke('auth:qr:cancel', authTargetId).catch(() => undefined);
         renderLogin(true);
       }
     });
@@ -565,7 +574,7 @@ function wireLogin(): void {
       authBusy = true;
       renderLogin(true);
       try {
-        await invoke('auth:submit-password', pwd);
+        await invoke('auth:submit-password', pwd, authTargetId);
         await refresh(true);
       } catch (err) {
         authError = cleanErr(err);
@@ -590,7 +599,7 @@ function wireLogin(): void {
       authBusy = true;
       renderLogin(true);
       try {
-        await invoke('auth:submit-password', pwd);
+        await invoke('auth:submit-password', pwd, authTargetId);
         await refresh(true);
       } catch (err) {
         authError = cleanErr(err);
@@ -614,7 +623,7 @@ function wireLogin(): void {
       authBusy = true;
       renderLogin(true);
       try {
-        await invoke('auth:send-code', raw);
+        await invoke('auth:send-code', raw, authTargetId);
         phoneSent = true;
         codeSent = true;
       } catch (err) {
@@ -640,7 +649,7 @@ function wireLogin(): void {
       authBusy = true;
       renderLogin(true);
       try {
-        await invoke('auth:submit-code', code);
+        await invoke('auth:submit-code', code, authTargetId);
       } catch (err) {
         authError = cleanErr(err);
       }
@@ -654,7 +663,7 @@ function wireLogin(): void {
       codeSent = false;
       phoneSent = false;
       authBusy = false;
-      void invoke('auth:phone:reset').catch(() => undefined);
+      void invoke('auth:phone:reset', authTargetId).catch(() => undefined);
       renderLogin(true);
     });
   });
@@ -662,7 +671,7 @@ function wireLogin(): void {
     btn.addEventListener('click', () => {
       authError = '';
       authBusy = false;
-      void invoke('auth:qr:cancel').catch(() => undefined);
+      void invoke('auth:qr:cancel', authTargetId).catch(() => undefined);
       void startQr();
     });
   });
@@ -671,7 +680,7 @@ function wireLogin(): void {
 async function startQr(): Promise<void> {
   try {
     qrStarted = true;
-    await invoke('auth:qr:start');
+    await invoke('auth:qr:start', authTargetId);
   } catch (e) {
     authError = cleanErr(e);
     renderLogin(true);
@@ -897,14 +906,15 @@ function providersCard(st: UiState): string {
     const status = p.connected
       ? `Conectado${p.accountLabel ? ` · ${esc(p.accountLabel)}` : ''}`
       : p.configured ? 'Não conectado' : 'Credenciais do app não configuradas neste instalador';
-    const actions = p.id === 'telegram'
-      ? (p.connected ? '<span class="ws-sub">Login pelo QR/código</span>' : '<span class="ws-sub">Entre pelo QR/código</span>')
-      : p.connected
-        ? `<button class="btn btn-danger-soft btn-sm" data-action="provider-disconnect" data-provider="${esc(p.id)}">Desconectar</button>`
+    const actions = p.connected
+      ? `<button class="btn btn-danger-soft btn-sm" data-action="account-disconnect" data-provider="${esc(p.id)}">Desconectar esta conta</button>`
+      : p.kind === 'telegram'
+        ? `<button class="btn btn-primary btn-sm" data-action="account-login" data-provider="${esc(p.id)}">Entrar nesta conta</button>`
         : `<button class="btn btn-primary btn-sm" data-action="provider-connect" data-provider="${esc(p.id)}" ${p.configured ? '' : 'disabled'}>Conectar</button>`;
     return `<div class="provider-card ${p.connected ? 'on' : ''}">
-      <div class="provider-head"><span class="provider-name">${ic('cloud', 15)} ${esc(p.label)}</span>${p.isDefault ? '<span class="provider-badge">Padrão</span>' : ''}</div>
+      <div class="provider-head"><span class="provider-name">${ic('cloud', 15)} ${esc(p.label)}${p.isMain ? '' : ' (outra conta)'}</span>${p.isDefault ? '<span class="provider-badge">Padrão</span>' : ''}</div>
       <div class="ws-sub">${status}</div>
+      ${p.folder ? `<div class="ws-sub">Pasta desta conta: <b>${esc(p.folder)}</b> — arquivo colocado nela vai só para esta conta.</div>` : ''}
       <div class="ws-sub">${quota}</div>
       ${p.error ? `<div class="ws-sub" style="color:#ffb3bf">${esc(p.error)}</div>` : ''}
       <div class="provider-actions">${actions}
@@ -919,11 +929,36 @@ function providersCard(st: UiState): string {
   }).join('');
   return `<section class="card workspace" style="margin-top:14px">
     <div class="workspace-head"><div class="ws-title-wrap"><div>
-      <h2 class="ws-title">${ic('cloud', 15)} Provedores de armazenamento</h2>
-      <div class="ws-sub">Telegram e Google Drive convivem na mesma lista. Importações e envio automático vão para o provedor padrão, ou para o escolhido por categoria. Desconectar apaga só o token deste computador — os arquivos remotos ficam.</div>
+      <h2 class="ws-title">${ic('cloud', 15)} Contas conectadas</h2>
+      <div class="ws-sub">Várias contas do Telegram e do Google Drive ficam ativas <b>ao mesmo tempo</b>, cada uma com sua pasta (“Arquivos do &lt;telefone&gt;” / “Email &lt;endereço&gt;”). Arquivo dentro da pasta de uma conta vai só para ela, nunca para outra. Fora das pastas de conta, vale o padrão/categoria. Desconectar apaga só a sessão/token e os registros locais <b>daquela</b> conta — os arquivos remotos e as outras contas ficam.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn btn-primary btn-sm" data-action="account-add-telegram">${ic('plus', 14)} Adicionar outra conta do Telegram</button>
+        <button class="btn btn-ghost btn-sm" data-action="account-add-drive">${ic('plus', 14)} Adicionar outra conta do Google Drive</button>
+      </div>
     </div></div></div>
     <div class="provider-grid">${cards}</div>
     <div class="provider-cats"><div class="ws-sub" style="margin-bottom:8px"><b>Destino por categoria</b></div><div class="provider-cat-grid">${catRows}</div></div>
+  </section>`;
+}
+
+function freyaCard(st: UiState): string {
+  const f = st.freya || { ligada: false, avisoAceito: false, aviso: '' };
+  const body = !f.ligada
+    ? `<div class="ws-sub">${esc(f.aviso)}</div>
+       <div style="margin-top:10px"><button class="btn btn-primary btn-sm" data-action="freya-on">Aceitar o aviso e ligar a Freya</button></div>`
+    : `<div class="ws-sub">Ligada. Ela só age quando você clica, só com nomes de arquivos (telefone e e-mail são removidos antes), e nunca move nem apaga nada sozinha.</div>
+       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+         <input id="freya-pedido" type="text" placeholder="Ex.: o PDF do contrato do mês passado" style="flex:1;min-width:220px;padding:9px 11px;border-radius:10px;border:1px solid var(--line-strong);background:rgba(10,18,38,.6);color:inherit" />
+         <button class="btn btn-primary btn-sm" data-action="freya-busca" ${freyaBusy ? 'disabled' : ''}>Buscar com a Freya</button>
+         <button class="btn btn-ghost btn-sm" data-action="freya-organizacao" ${freyaBusy ? 'disabled' : ''}>Sugerir organização</button>
+         <button class="btn btn-danger-soft btn-sm" data-action="freya-off">Desligar a Freya</button>
+       </div>
+       ${freyaResult ? `<div class="ws-sub" style="white-space:pre-wrap;margin-top:10px">${esc(freyaResult)}</div>` : ''}`;
+  return `<section class="card workspace" style="margin-top:14px">
+    <div class="workspace-head"><div class="ws-title-wrap"><div>
+      <h2 class="ws-title">${ic('sparkle', 15)} Freya (ajuda na nuvem)</h2>
+      ${body}
+    </div></div></div>
   </section>`;
 }
 
@@ -1077,7 +1112,7 @@ function renderMain(st: UiState, force = false): void {
       <div class="workspace-head">
         <div class="ws-title-wrap"><div>
           <h2 class="ws-title">${ic('globe', 15)} Painel web local</h2>
-          <div class="ws-sub">Veja, busque, baixe, assista e ouça seus arquivos pelo navegador — e renomeie ou mova para a lixeira. Por padrão só neste computador (127.0.0.1), protegido por token.</div>
+          <div class="ws-sub">Veja, busque, baixe, assista e ouça seus arquivos pelo navegador — e renomeie ou mova para a lixeira. Por padrão só neste computador (127.0.0.1), protegido por token. <b>Atenção: o painel enxerga os arquivos de TODAS as contas conectadas</b> — quem tiver o token vê tudo.</div>
         </div></div>
         <div class="ws-actions">
           ${web.running ? `<button class="btn btn-primary" data-action="web-open">${ic('open', 14)} Abrir painel</button>` : ''}
@@ -1101,6 +1136,7 @@ function renderMain(st: UiState, force = false): void {
     ${updateBanner(st.update)}
     ${hero}
     ${providersCard(st)}
+    ${freyaCard(st)}
     ${webCard}
     <section class="card workspace">
       <div class="workspace-head">
@@ -1144,6 +1180,80 @@ function renderMain(st: UiState, force = false): void {
 async function act(action: string, el: HTMLElement): Promise<void> {
   const rel = el.dataset.rel || '';
   switch (action) {
+    case 'account-add-telegram': {
+      const res = await invoke('account:add-telegram');
+      if (res?.ok && res.id) {
+        authTargetId = res.id;
+        addingAccount = true;
+        qrStarted = false; authError = ''; authTab = 'qr';
+        lastLoginKey = '';
+        await refresh(true);
+      } else toast('error', res?.message || 'Não foi possível adicionar a conta.');
+      return;
+    }
+    case 'account-login': {
+      authTargetId = el.dataset.provider || 'telegram';
+      addingAccount = authTargetId !== 'telegram' || !(S?.loggedIn);
+      qrStarted = false; authError = ''; authTab = 'qr'; lastLoginKey = '';
+      await refresh(true);
+      return;
+    }
+    case 'account-back': {
+      invoke('auth:qr:cancel', authTargetId).catch(() => undefined);
+      addingAccount = false;
+      authTargetId = 'telegram';
+      qrStarted = false;
+      await refresh(true);
+      return;
+    }
+    case 'account-add-drive': {
+      toast('info', 'Abrindo o navegador para autorizar a outra conta do Google Drive…');
+      const res = await invoke('account:add-drive');
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Outra conta do Google Drive conectada.' : res?.message || 'Não foi possível conectar.');
+      await refresh(true);
+      return;
+    }
+    case 'account-disconnect': {
+      const id = el.dataset.provider || '';
+      const prov = S?.providers.find((p) => p.id === id);
+      const ok = await showModal({ title: 'Desconectar esta conta', text: `Só a conta ${prov?.label || ''} ${prov?.accountLabel || ''} será desconectada: sessão/token e registros locais dela são apagados deste computador. Os arquivos remotos ficam, e as outras contas não são tocadas.`, confirmLabel: 'Desconectar só esta conta', danger: true });
+      if (!ok) return;
+      const res = await invoke('account:disconnect', id);
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Conta desconectada.' : res?.message || 'Falha ao desconectar.');
+      await refresh(true);
+      return;
+    }
+    case 'freya-on': {
+      const res = await invoke('freya:set', true);
+      toast(res?.ok ? 'ok' : 'error', res?.ok ? 'Freya ligada.' : res?.message || 'Falha.');
+      await refresh(true);
+      return;
+    }
+    case 'freya-off': {
+      await invoke('freya:set', false);
+      freyaResult = '';
+      toast('info', 'Freya desligada. O Merlin Driver continua igual sem ela.');
+      await refresh(true);
+      return;
+    }
+    case 'freya-busca': {
+      const pedido = document.querySelector<HTMLInputElement>('#freya-pedido')?.value || '';
+      if (!pedido.trim()) { toast('error', 'Escreva o que você está procurando.'); return; }
+      freyaBusy = true; lastMainJson = ''; await refresh(true);
+      const res = await invoke('freya:busca', pedido);
+      freyaBusy = false;
+      freyaResult = res?.ok ? res.resposta : (res?.message || 'A Freya não respondeu agora.');
+      lastMainJson = ''; await refresh(true);
+      return;
+    }
+    case 'freya-organizacao': {
+      freyaBusy = true; lastMainJson = ''; await refresh(true);
+      const res = await invoke('freya:organizacao');
+      freyaBusy = false;
+      freyaResult = res?.ok ? res.resposta : (res?.message || 'A Freya não respondeu agora.');
+      lastMainJson = ''; await refresh(true);
+      return;
+    }
     case 'provider-connect': {
       const id = el.dataset.provider || '';
       toast('info', 'Abrindo o navegador para autorizar o provedor…');
@@ -1886,6 +1996,8 @@ function wireEvents(): void {
         break;
       }
       case 'auth:success': {
+        addingAccount = false;
+        authTargetId = 'telegram';
         resetLocalUi();
         void refresh(true);
         break;
@@ -2008,7 +2120,10 @@ async function refresh(force = false): Promise<void> {
   try {
     const st: UiState = normalizeState(await invoke('state:get'));
     S = st;
-    if (st.loggedIn || st.providers?.some((p) => p.connected)) {
+    if (addingAccount) {
+      renderLogin(force);
+      if (authTab === 'qr' && st.apiConfigured && !qrStarted && !st.auth.qrActive && !st.auth.waitingPassword) void startQr();
+    } else if (st.loggedIn || st.providers?.some((p) => p.connected)) {
       if (st.upload) lastUpload = st.upload;
       else if (!st.uploading) lastUpload = null;
       renderMain(st, force);

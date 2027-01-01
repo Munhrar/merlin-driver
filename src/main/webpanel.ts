@@ -18,6 +18,7 @@ export interface WebFile {
   size: number;
   mtime: number;
   trashed: boolean;
+  account?: string;
 }
 
 export interface WebPanelDeps {
@@ -367,7 +368,7 @@ export function panelHtml(version: string): string {
   <img src="/logo.png" alt="">
   <div>
     <h1>Merlin <b>Driver</b> · Painel web</h1>
-    <div class="sub">Seus arquivos do Telegram, direto no navegador · v${version}</div>
+    <div class="sub">Arquivos de TODAS as contas conectadas, direto no navegador — quem tem o token vê tudo · v${version}</div>
   </div>
 </header>
 <main>
@@ -410,7 +411,7 @@ function render(){const q=$('#q').value.toLowerCase();
     const acts=f.trashed
       ?'<button class="small" data-a="restore" data-p="'+esc(f.path)+'">Restaurar</button><button class="small danger" data-a="delete" data-p="'+esc(f.path)+'">Excluir de vez</button>'
       :'<a href="'+dl+'"><button class="small">Baixar</button></a><button class="small" data-a="rename" data-p="'+esc(f.path)+'" data-n="'+esc(f.name)+'">Renomear</button><button class="small danger" data-a="trash" data-p="'+esc(f.path)+'">Lixeira</button>';
-    return '<div class="card"><div class="thumb">'+media(f)+'</div><div class="name">'+esc(f.name)+'</div><div class="meta">'+esc(f.folder||'Raiz')+' · '+fmt(f.size)+'</div><div class="actions">'+acts+'</div></div>'}).join('')}
+    return '<div class="card"><div class="thumb">'+media(f)+'</div><div class="name">'+esc(f.name)+'</div><div class="meta">'+esc(f.folder||'Raiz')+(f.account?' · '+esc(f.account):'')+' · '+fmt(f.size)+'</div><div class="actions">'+acts+'</div></div>'}).join('')}
 async function act(a,p,n){try{
   if(a==='rename'){const novo=prompt('Novo nome do arquivo:',n);if(!novo||novo===n)return;await api('/api/rename',{method:'POST',body:JSON.stringify({path:p,newName:novo})})}
   else if(a==='trash'){if(!confirm('Mover para a lixeira? Você pode restaurar depois.'))return;await api('/api/trash',{method:'POST',body:JSON.stringify({path:p})})}

@@ -9,6 +9,7 @@ export interface UserInfo {
   firstName: string;
   lastName: string;
   username: string;
+  phone?: string;
 }
 
 export interface SentDoc {
@@ -197,7 +198,7 @@ export class TelegramService {
       autoReconnect: true,
       deviceModel: 'Merlin Driver Desktop',
       systemVersion: 'Windows 10',
-      appVersion: '1.3.4',
+      appVersion: '1.4.0',
       langCode: 'pt',
     } as any);
   }
@@ -250,6 +251,7 @@ export class TelegramService {
       firstName: String(me.firstName || me.first_name || ''),
       lastName: String(me.lastName || me.last_name || ''),
       username: String(me.username || ''),
+      phone: me.phone ? '+' + String(me.phone).replace(/^\+/, '') : undefined,
     };
   }
 

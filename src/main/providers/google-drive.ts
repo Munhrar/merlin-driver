@@ -95,7 +95,7 @@ async function readSlice(handle: FileHandle, start: number, length: number): Pro
 }
 
 export class GoogleDriveProvider implements StorageProvider {
-  readonly id = 'google-drive';
+  readonly id: string;
   readonly label = LABEL;
 
   private readonly fetchFn: FetchFn;
@@ -108,7 +108,9 @@ export class GoogleDriveProvider implements StorageProvider {
     tokenStore: TokenStore,
     private readonly openExternal: OpenExternal,
     fetchFn?: FetchFn,
+    id = 'google-drive',
   ) {
+    this.id = id;
     this.fetchFn = fetchFn ?? defaultFetch;
     this.tokens = new OAuthTokenManager(this.id, LABEL, tokenStore, (refreshToken, previous) =>
       refreshAccessToken(

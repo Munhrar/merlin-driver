@@ -94,6 +94,7 @@ jobs:
           npm run test:webpanel
           npm run test:update
           npm run test:linux
+          npm run test:multi
           npm run test:regressions
 
   build-windows:
@@ -266,6 +267,7 @@ jobs:
             gh release create "$TAG" "${args[@]}"
           fi
 
-          gh release upload "$TAG" "${arquivos[@]}" --clobber
+          (cd instaladores && sha256sum "MerlinDriver-Setup-$VERSION.exe" "MerlinDriver-Setup-$VERSION.msi" "MerlinDriver-$VERSION.AppImage" "MerlinDriver-$VERSION.deb" > SHA256SUMS.txt)
+          gh release upload "$TAG" "${arquivos[@]}" "instaladores/SHA256SUMS.txt" --clobber
           echo "Release $TAG publicada com os 4 instaladores:"
           gh release view "$TAG" --json url --jq .url
